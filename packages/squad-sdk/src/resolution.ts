@@ -1028,6 +1028,21 @@ export interface SquadStateContext {
 }
 
 /**
+ * The project's repository root (worktree-aware), or the parent of its squad dir when git is
+ * unavailable or the project isn't in a repository. Needs no state backend, so callers that only
+ * want paths (hooks) don't depend on the state being reachable.
+ */
+export function projectRepoRoot(startDir: string, paths: ResolvedSquadPaths): string {
+  try {
+    return execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: startDir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
+    }).trim();
+  } catch {
+    return path.resolve(paths.projectDir, '..');
+  }
+}
+
+/**
  * Resolve the full squad state context: paths + state backend.
  *
  * Call once at command entry and thread the context through to SDK functions.
@@ -1047,17 +1062,7 @@ export function resolveSquadState(
   const paths = resolveSquadPaths(startDir);
   if (!paths) return null;
 
-  // Resolve actual repo root via git — handles linked worktrees correctly
-  const effectiveStart = startDir ?? process.cwd();
-  let repoRoot: string;
-  try {
-    repoRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: effectiveStart, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
-    }).trim();
-  } catch {
-    // Fallback: derive from .squad/ parent if git is unavailable
-    repoRoot = path.resolve(paths.projectDir, '..');
-  }
+  const repoRoot = projectRepoRoot(startDir ?? process.cwd(), paths);
 
   // A linked team owns its state (#2320): a git backend keeps it on the team
   // repo's state branch, not the project's. Fail closed when that repo cannot
@@ -1167,32 +1172,77 @@ function linkedTeamRepoRoot(paths: ResolvedSquadPaths, type: StateBackendType): 
  * `squad sync --pull` does), adopt it, and fail clearly when the remote can't be reached.
  */
 function adoptPublishedState(repo: string, paths: ResolvedSquadPaths, type: StateBackendType): void {
+  if (type === 'two-layer' && isShallowRepository(repo)) {
+    throw new Error(`The linked team at ${paths.teamDir} uses the 'two-layer' state backend, whose notes are anchored on the ` +
+      `repository's root commit, which the shallow clone ${repo} doesn't have. Fetch the full history first ` +
+      `(git -C "${repo}" fetch --unshallow), so Squad does not start a separate notes history.`);
+  }
   const need = {
     branch: gitRefSha(repo, STATE_BRANCH_REF) === null,
     // The notes are needed on their own: a clone first used with `orphan`, or a team that
     // published notes before its branch, has one without the other.
     notes: type === 'two-layer' && gitRefSha(repo, STATE_NOTES_REF) === null,
   };
-  if (!need.branch && !need.notes) return;
-  const remotes = gitRemotes(repo);
-  const remote = stateSyncRemote(repo, remotes, paths, type);
-  if (remote) {
-    try {
-      fetchPublishedState(repo, remote, paths, type, need);
-    } catch (err) {
-      // Offline, a normal clone's remote-tracking ref is still the team's published branch (maybe
-      // stale; `squad sync --pull` fast-forwards it later). Notes can't be adopted without the
-      // remote, so a two-layer clone that still needs them fails rather than start its own history.
-      if (need.notes || gitRefSha(repo, `refs/remotes/${remote}/squad-state`) === null) throw err;
+  if (need.notes && hasAgentNotes(repo)) {
+    // Git can't create refs/notes/squad next to refs/notes/squad/<agent> (#2579), so neither
+    // adoption nor the backend can: there is nothing to adopt into, and nothing to diverge.
+    need.notes = false;
+    if (!warnedAgentNotes.has(repo)) {
+      warnedAgentNotes.add(repo);
+      console.warn(`⚠️  The team repo ${repo} has per-agent notes (refs/notes/squad/*), so the two-layer notes mirror ` +
+        `(refs/notes/squad) can't be created there. State is kept on the squad-state branch. See github/squad#2579.`);
     }
   }
-  if (need.branch) adoptTrackingBranch(repo, remotes, paths, type);
+  if (!need.branch && !need.notes) return;
+  const remotes = gitRemotes(repo);
+  const remote = stateSyncRemote(repo);
+  // One name per call: two processes adopting at once must not delete each other's fetched notes.
+  const holdingRef = `refs/squad-fetch/notes-squad-${process.pid}-${crypto.randomUUID()}`;
+  try {
+    let fetched: { branchPublished: boolean; notesFetched: boolean } | undefined;
+    if (remote) {
+      try {
+        fetched = fetchPublishedState(repo, remote, paths, type, need, holdingRef);
+      } catch (err) {
+        // Offline, a normal clone's remote-tracking ref is still the team's published branch (maybe
+        // stale; `squad sync --pull` fast-forwards it later). Notes can't be adopted without the
+        // remote, so a two-layer clone that still needs them fails rather than start its own history.
+        if (need.notes || gitRefSha(repo, `refs/remotes/${remote}/squad-state`) === null) throw err;
+      }
+    }
+    if (need.branch) {
+      // The remote answered and has no state branch: a tracking ref for it is left over from a
+      // branch deleted there, and adopting it would bring the deleted state back.
+      const candidates = fetched && !fetched.branchPublished ? remotes.filter((r) => r !== remote) : remotes;
+      adoptTrackingBranch(repo, candidates, paths, type);
+    }
+    // Notes come last: if the remotes disagree about the branch, no notes are installed either.
+    if (fetched?.notesFetched) adoptFetchedNotes(repo, holdingRef);
+  } finally {
+    try {
+      execFileSync('git', ['update-ref', '-d', holdingRef], { cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch {
+      // Best-effort cleanup of the holding ref; nothing reads it again.
+    }
+  }
+}
+
+/** Team repos already warned about per-agent notes, so a long-running server says it once. */
+const warnedAgentNotes = new Set<string>();
+
+/** Whether `repo` holds per-agent notes refs (`refs/notes/squad/<agent>`). */
+function hasAgentNotes(repo: string): boolean {
+  try {
+    return execFileSync('git', ['for-each-ref', '--count=1', '--format=%(refname)', 'refs/notes/squad/'], {
+      cwd: repo, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
+    }).trim() !== '';
+  } catch {
+    return false;
+  }
 }
 
 const STATE_BRANCH_REF = 'refs/heads/squad-state';
 const STATE_NOTES_REF = 'refs/notes/squad';
-/** Where adoption fetches the published notes first: outside refs/notes/, so nothing local is replaced. */
-const FETCHED_NOTES_REF = 'refs/squad-fetch/notes-squad';
 
 /**
  * Create the local squad-state branch from the remote-tracking ref of a configured remote. The refs
@@ -1233,11 +1283,13 @@ function gitRemotes(repo: string): string[] {
 }
 
 /**
- * The remote that holds the team's published state, as `squad sync` would pick it: the current
- * branch's remote, else `origin`, else the only remote. Null when the repo has no remote. When it
- * can't tell (several remotes, none of them `origin`, and no upstream), it fails rather than guess.
+ * The remote that holds a linked team's published state, for adoption and `squad sync` alike: the
+ * current branch's remote, else `origin`, else the only remote. Null when the repo has no remote.
+ * When it can't tell (several remotes, none of them `origin`, and no upstream), it fails rather
+ * than guess.
  */
-function stateSyncRemote(repo: string, remotes: string[], paths: ResolvedSquadPaths, type: StateBackendType): string | null {
+export function stateSyncRemote(repo: string): string | null {
+  const remotes = gitRemotes(repo);
   if (remotes.length === 0) return null;
   try {
     const branch = execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: repo, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
@@ -1248,14 +1300,45 @@ function stateSyncRemote(repo: string, remotes: string[], paths: ResolvedSquadPa
   }
   if (remotes.includes('origin')) return 'origin';
   if (remotes.length === 1) return remotes[0]!;
-  throw new Error(`The linked team at ${paths.teamDir} uses the '${type}' state backend, and its repo ${repo} doesn't have ` +
-    `the team's published state yet, but Squad can't tell which of its remotes (${remotes.join(', ')}) holds it. ` +
-    `Run \`squad sync --pull --remote <name>\` with that remote, or set an upstream for the current branch.`);
+  throw new Error(`The linked team's repo ${repo} keeps its state on a git backend, but Squad can't tell which of its ` +
+    `remotes (${remotes.join(', ')}) holds the published state. Run \`squad sync --pull --remote <name>\` with that remote, or set an upstream for the current branch.`);
 }
 
 /** Fetching must never stop at a credential prompt: resolution runs inside MCP servers. */
 const NON_INTERACTIVE_GIT = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
 const PUBLISHED_STATE_FETCH_TIMEOUT_MS = 60_000;
+
+/** One git config value as git run in `repo` sees it, or undefined. */
+function gitConfigValue(repo: string, key: string): string | undefined {
+  try {
+    return execFileSync('git', ['config', '--get', key], { cwd: repo, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The environment for a git network command that must not prompt. GIT_TERMINAL_PROMPT doesn't reach
+ * ssh, which asks for passphrases and host keys on the controlling terminal, so the ssh command git
+ * would use (GIT_SSH_COMMAND, core.sshCommand, GIT_SSH, then `ssh`) gets its own batch option.
+ * A wrapper Squad doesn't recognize is left as it is: it may not take ssh's options, and the
+ * fetch timeout still bounds it.
+ *
+ * @internal exported for tests
+ */
+export function nonInteractiveGitEnv(repo: string, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const result: NodeJS.ProcessEnv = { ...env, ...NON_INTERACTIVE_GIT };
+  const command = env['GIT_SSH_COMMAND'] || gitConfigValue(repo, 'core.sshCommand')
+    // GIT_SSH is a program, not a shell command, so it needs quoting to become one.
+    || (env['GIT_SSH'] ? `'${env['GIT_SSH'].replace(/'/g, "'\\''")}'` : 'ssh');
+  const first = /^\s*(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(command);
+  const program = (first?.[1] ?? first?.[2] ?? first?.[3] ?? '').split(/[\\/]/).pop()!.toLowerCase().replace(/\.exe$/, '');
+  const variant = (env['GIT_SSH_VARIANT'] || gitConfigValue(repo, 'ssh.variant') || 'auto').toLowerCase();
+  const kind = variant === 'auto' ? program : variant;
+  if (kind === 'ssh') result['GIT_SSH_COMMAND'] = `${command} -o BatchMode=yes`;
+  else if (kind === 'plink' || kind === 'putty') result['GIT_SSH_COMMAND'] = `${command} -batch`;
+  return result;
+}
 
 /**
  * Fetch what the team repo still needs from `remote`: its squad-state branch into the
@@ -1263,8 +1346,7 @@ const PUBLISHED_STATE_FETCH_TIMEOUT_MS = 60_000;
  * the per-agent `refs/notes/squad/*`, which can't coexist with it in one repository (#2579). The
  * notes go to a holding ref first and become `refs/notes/squad` only if no local notes exist then:
  * git doesn't require a fast-forward under refs/notes/, so fetching there directly could replace
- * local notes. A shallow clone is refused for notes: they sit on the real root commit, which it
- * doesn't have, so the backend would anchor its next write on the shallow boundary instead.
+ * local notes. Returns whether the remote publishes the branch, and whether the notes were fetched.
  */
 function fetchPublishedState(
   repo: string,
@@ -1272,12 +1354,13 @@ function fetchPublishedState(
   paths: ResolvedSquadPaths,
   type: StateBackendType,
   need: { branch: boolean; notes: boolean },
-): void {
+  holdingRef: string,
+): { branchPublished: boolean; notesFetched: boolean } {
   const options = {
     cwd: repo,
     encoding: 'utf-8' as const,
     stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, ...NON_INTERACTIVE_GIT },
+    env: nonInteractiveGitEnv(repo),
     timeout: PUBLISHED_STATE_FETCH_TIMEOUT_MS,
   };
   const prefix = `The linked team at ${paths.teamDir} uses the '${type}' state backend, and its repo ${repo} doesn't have ` +
@@ -1296,39 +1379,34 @@ function fetchPublishedState(
     throw failure(`check '${remote}' for the team's published state`, err);
   }
   const published = new Set(listing.split(/\r?\n/).map((line) => line.split('\t')[1]?.trim()).filter(Boolean));
-  const fetchBranch = need.branch && published.has(STATE_BRANCH_REF);
+  const branchPublished = published.has(STATE_BRANCH_REF);
+  const fetchBranch = need.branch && branchPublished;
   const fetchNotes = need.notes && published.has(STATE_NOTES_REF);
-  if (!fetchBranch && !fetchNotes) return;
-  if (fetchNotes && isShallowRepository(repo)) {
-    throw new Error(`${prefix} Its notes are anchored on the repository's root commit, which this shallow clone doesn't ` +
-      `have, so Squad won't adopt them. Fetch the full history first (git -C "${repo}" fetch --unshallow).`);
-  }
+  if (!fetchBranch && !fetchNotes) return { branchPublished, notesFetched: false };
   const refspecs: string[] = [];
   if (fetchBranch) refspecs.push(`+${STATE_BRANCH_REF}:refs/remotes/${remote}/squad-state`);
-  if (fetchNotes) refspecs.push(`+${STATE_NOTES_REF}:${FETCHED_NOTES_REF}`);
+  if (fetchNotes) refspecs.push(`+${STATE_NOTES_REF}:${holdingRef}`);
   try {
     execFileSync('git', ['fetch', '--quiet', '--no-tags', remote, ...refspecs], options);
   } catch (err) {
     throw failure(`fetch the team's published state from '${remote}'`, err);
   }
-  if (fetchNotes) adoptFetchedNotes(repo);
+  return { branchPublished, notesFetched: fetchNotes };
 }
 
 /** Make the fetched notes the local notes ref, only if none exists; never replace local notes. */
-function adoptFetchedNotes(repo: string): void {
-  const fetched = gitRefSha(repo, FETCHED_NOTES_REF);
+function adoptFetchedNotes(repo: string, holdingRef: string): void {
   try {
-    if (fetched === null) return;
+    const fetched = gitRefSha(repo, holdingRef);
+    if (fetched === null) throw new Error('the fetched notes are missing');
     // Create only: if local notes appeared meanwhile, they stay, and a later push reports any divergence.
-    execFileSync('git', ['update-ref', STATE_NOTES_REF, fetched, ''], { cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
-  } catch {
-    // Local notes exist now; they are kept as they are.
-  } finally {
-    try {
-      execFileSync('git', ['update-ref', '-d', FETCHED_NOTES_REF], { cwd: repo, stdio: ['pipe', 'pipe', 'pipe'] });
-    } catch {
-      // Best-effort cleanup of the holding ref; the next adoption overwrites it.
-    }
+    execFileSync('git', ['update-ref', STATE_NOTES_REF, fetched, ''], { cwd: repo, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] });
+  } catch (err) {
+    if (gitRefSha(repo, STATE_NOTES_REF) !== null) return;
+    // No local notes either: a locked ref or a file system error. The next write would start a
+    // notes history of its own although the team has published one.
+    throw new Error(`Could not create ${STATE_NOTES_REF} in the team repo ${repo} from the team's published notes ` +
+      `(${err instanceof Error ? err.message.trim() : String(err)}). Fix that and try again, so Squad does not start a separate notes history.`);
   }
 }
 

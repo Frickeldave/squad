@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { clearResolveSquadCache, resolveSquadState } from '../packages/squad-sdk/src/resolution.js';
+import { clearResolveSquadCache, nonInteractiveGitEnv, resolveSquadState } from '../packages/squad-sdk/src/resolution.js';
 
 // Outside this checkout: anywhere under it, `git rev-parse` would find the Squad repo itself.
 let root: string;
@@ -518,6 +518,78 @@ describe('adopting published state safely (#2351 review)', () => {
     expect(git(team, ['rev-parse', '--is-shallow-repository'])).toBe('true');
     expect(() => resolveSquadState(makeProject('../team', 'two-layer'))).toThrow(/shallow clone[\s\S]*fetch --unshallow/);
     expect(refs(team, 'refs/notes/')).toBe('');
+  });
+
+  it("doesn't bring back a state branch that was deleted on the remote", { timeout: 60_000 }, () => {
+    const remote = publish('orphan');
+    const team = clone(remote);
+    expect(refs(team, 'refs/remotes/origin/squad-state')).not.toBe('');
+    git(remote, ['update-ref', '-d', 'refs/heads/squad-state']);
+    resolveSquadState(makeProject('../team'));
+    expect(refs(team, 'refs/heads/squad-state')).toBe('');
+  });
+
+  it('two-layer: installs no notes when the remotes disagree about the branch', { timeout: 60_000 }, () => {
+    const remote = publish('two-layer');
+    const team = clone(remote);
+    const other = join(root, 'other.git');
+    git(root, ['clone', '-q', '--bare', remote, other]);
+    const diverged = git(other, ['-c', 'user.name=T', '-c', 'user.email=t', 'commit-tree', '-m', 'diverge', '-p', 'squad-state', 'squad-state^{tree}']);
+    git(other, ['update-ref', 'refs/heads/squad-state', diverged]);
+    git(team, ['remote', 'add', 'other', other]);
+    git(team, ['fetch', '-q', 'other']);
+    expect(() => resolveSquadState(makeProject('../team', 'two-layer'))).toThrow(/remotes disagree/);
+    expect(refs(team, 'refs/notes/')).toBe('');
+    expect(refs(team, 'refs/squad-fetch/')).toBe('');
+  });
+
+  it("two-layer: fails when the notes ref can't be created, instead of starting a separate history", { timeout: 60_000 }, () => {
+    const team = clone(publish('two-layer'));
+    mkdirSync(join(team, '.git', 'refs', 'notes'), { recursive: true });
+    writeFileSync(join(team, '.git', 'refs', 'notes', 'squad.lock'), '');
+    expect(() => resolveSquadState(makeProject('../team', 'two-layer'))).toThrow(/Could not create refs\/notes\/squad[\s\S]*separate notes history/);
+    expect(refs(team, 'refs/squad-fetch/')).toBe('');
+  });
+
+  it('two-layer: per-agent notes in the clone, which block the mirror ref, do not block state access (#2579)', { timeout: 60_000 }, () => {
+    const team = clone(publish('two-layer'));
+    git(team, ['notes', '--ref=squad/alice', 'add', '-m', '{}', 'HEAD']);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const ctx = resolveSquadState(makeProject('../team', 'two-layer'))!;
+    expect(ctx.backend.read('decisions/inbox/published.md')).toBe('# Published\n');
+    expect(warn.mock.calls.flat().join('\n')).toContain('#2579');
+    expect(refs(team, 'refs/notes/')).toBe('refs/notes/squad/alice');
+  });
+
+  it('two-layer: refuses a shallow clone even when no notes are published yet; orphan still works there', { timeout: 60_000 }, () => {
+    const remote = publish('orphan', true);
+    const team = clone(pathToFileURL(remote).href, ['--depth', '1']);
+    expect(() => resolveSquadState(makeProject('../team', 'two-layer'))).toThrow(/shallow clone[\s\S]*fetch --unshallow/);
+    rmSync(join(root, 'project'), { recursive: true, force: true });
+    clearResolveSquadCache();
+    expect(resolveSquadState(makeProject('../team', 'orphan'))!.backend.read('decisions/inbox/published.md')).toBe('# Published\n');
+    expect(refs(team, 'refs/heads/squad-state')).toBe('refs/heads/squad-state');
+  });
+
+  describe('keeps ssh from prompting, on top of the ssh command the user configured', () => {
+    const ssh = (config: Record<string, string>, env: NodeJS.ProcessEnv = {}) => {
+      const repo = join(root, 'ssh-repo');
+      git(root, ['init', '-q', repo]);
+      // Shadow any core.sshCommand of the machine running the tests.
+      for (const [key, value] of Object.entries({ 'core.sshCommand': '', 'ssh.variant': 'auto', ...config })) git(repo, ['config', key, value]);
+      return nonInteractiveGitEnv(repo, env)['GIT_SSH_COMMAND'];
+    };
+    it.each<[string, Record<string, string>, NodeJS.ProcessEnv, string | undefined]>([
+      ['plain ssh', {}, {}, 'ssh -o BatchMode=yes'],
+      ['core.sshCommand', { 'core.sshCommand': 'ssh -i ~/.ssh/team' }, {}, 'ssh -i ~/.ssh/team -o BatchMode=yes'],
+      ['GIT_SSH_COMMAND over core.sshCommand', { 'core.sshCommand': 'ssh -i a' }, { GIT_SSH_COMMAND: '"C:/Program Files/ssh.exe" -i b' }, '"C:/Program Files/ssh.exe" -i b -o BatchMode=yes'],
+      ['GIT_SSH, a program path', {}, { GIT_SSH: '/opt/my tools/ssh' }, "'/opt/my tools/ssh' -o BatchMode=yes"],
+      ['plink', { 'core.sshCommand': 'plink' }, {}, 'plink -batch'],
+      ['a wrapper declared as ssh', { 'core.sshCommand': 'corp-ssh', 'ssh.variant': 'ssh' }, {}, 'corp-ssh -o BatchMode=yes'],
+      ['an unknown wrapper, left as it is', { 'core.sshCommand': 'corp-ssh' }, {}, undefined],
+    ])('%s', (_label, config, env, expected) => {
+      expect(ssh(config, env)).toBe(expected);
+    });
   });
 
   it("doesn't fetch anything when asked not to adopt", { timeout: 60_000 }, () => {

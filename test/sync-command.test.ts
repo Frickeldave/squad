@@ -207,6 +207,94 @@ describe('squad sync in a linked project on a git backend (#2320)', () => {
     expect(git(teamB, ['rev-parse', 'squad-state'])).toBe(git(remote, ['rev-parse', 'squad-state']));
   });
 
+  /** Project A has published two-layer state; returns its remote, and project B on a fresh clone. */
+  const publishedTwoLayer = async () => {
+    const remote = bareTeam();
+    const teamA = cloneTeam(remote, 'team-a');
+    const projectA = linkProject('project-a', 'team-a', 'two-layer');
+    write(projectA, 'decisions/inbox/first.md', '# First\n');
+    await runSync({ direction: 'push', cwd: projectA, quiet: true });
+    const teamB = cloneTeam(remote, 'team-b');
+    return { remote, teamA, projectA, teamB, projectB: linkProject('project-b', 'team-b', 'two-layer') };
+  };
+  const NOTES = 'refs/notes/squad';
+
+  it('two-layer: pulls notes from a remote that has no state branch', { timeout: 60_000 }, async () => {
+    const { remote, teamB, projectB } = await publishedTwoLayer();
+    git(remote, ['update-ref', '-d', 'refs/heads/squad-state']);
+    await runSync({ direction: 'pull', cwd: projectB, quiet: true });
+    expect(git(teamB, ['rev-parse', NOTES])).toBe(git(remote, ['rev-parse', NOTES]));
+    // The tracking ref the clone still has for the deleted branch doesn't bring it back.
+    expect(git(teamB, ['for-each-ref', 'refs/heads/squad-state'])).toBe('');
+  });
+
+  it('two-layer: pushes notes from a clone that has no state branch', { timeout: 60_000 }, async () => {
+    const remote = bareTeam();
+    const team = cloneTeam(remote, 'team');
+    git(team, ['notes', '--ref=squad/dallas', 'add', '-m', '{}', 'HEAD']);
+    await runSync({ direction: 'push', cwd: linkProject('project', 'team', 'two-layer'), quiet: true });
+    expect(git(remote, ['for-each-ref', '--format=%(refname)', 'refs/notes'])).toBe('refs/notes/squad/dallas');
+  });
+
+  it('two-layer: sync keeps notes that were never pushed, and publishes them', { timeout: 60_000 }, async () => {
+    const { remote, teamA, projectA } = await publishedTwoLayer();
+    write(projectA, 'decisions/inbox/unpushed.md', '# Unpushed\n');
+    const ahead = git(teamA, ['rev-parse', NOTES]);
+    await runSync({ direction: 'pull', cwd: projectA, quiet: true });
+    expect(git(teamA, ['rev-parse', NOTES])).toBe(ahead);
+    await runSync({ direction: 'both', cwd: projectA, quiet: true });
+    expect(git(remote, ['rev-parse', NOTES])).toBe(ahead);
+  });
+
+  it('two-layer: pull keeps diverged local notes and reports them', { timeout: 60_000 }, async () => {
+    const { projectA, teamB, projectB } = await publishedTwoLayer();
+    write(projectB, 'decisions/inbox/b.md', '# B\n');
+    write(projectA, 'decisions/inbox/a.md', '# A\n');
+    await runSync({ direction: 'push', cwd: projectA, quiet: true });
+    const mine = git(teamB, ['rev-parse', NOTES]);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await runSync({ direction: 'pull', cwd: projectB });
+      expect(log.mock.calls.flat().join('\n')).toMatch(/notes squad: diverged from remote/);
+    } finally {
+      log.mockRestore();
+    }
+    expect(git(teamB, ['rev-parse', NOTES])).toBe(mine);
+    expect(git(teamB, ['for-each-ref', 'refs/squad-fetch'])).toBe('');
+  });
+
+  it('syncs for a linked project that is not a git repository', { timeout: 60_000 }, async () => {
+    const remote = bareTeam();
+    cloneTeam(remote, 'team');
+    const project = linkProject('project', 'team', 'orphan');
+    fs.rmSync(path.join(project, '.git'), { recursive: true, force: true });
+    write(project, 'decisions/inbox/first.md', '# First\n');
+    await runSync({ direction: 'both', cwd: project, quiet: true });
+    expect(git(remote, ['show', 'squad-state:decisions/inbox/first.md'])).toBe('# First');
+  });
+
+  it("uses the team repo's only remote when it isn't origin, and refuses to guess between two", { timeout: 60_000 }, async () => {
+    const remote = bareTeam();
+    const team = cloneTeam(remote, 'team');
+    git(team, ['remote', 'rename', 'origin', 'upstream']);
+    git(team, ['checkout', '-q', '--detach']);
+    const project = linkProject('project', 'team', 'orphan');
+    write(project, 'decisions/inbox/first.md', '# First\n');
+    await runSync({ direction: 'both', cwd: project, quiet: true });
+    expect(git(remote, ['show', 'squad-state:decisions/inbox/first.md'])).toBe('# First');
+
+    git(team, ['remote', 'add', 'backup', remote]);
+    await expect(runSync({ direction: 'both', cwd: project, quiet: true })).rejects.toThrow(/can't tell which of its remotes/);
+    await expect(runSync({ direction: 'both', cwd: project, remote: 'backup', quiet: true })).resolves.toBeUndefined();
+  });
+
+  it('fails when the remote is unreachable, instead of calling it empty', { timeout: 60_000 }, async () => {
+    const team = cloneTeam(bareTeam(), 'team');
+    git(team, ['remote', 'set-url', 'origin', path.join(root, 'unreachable.git')]);
+    const project = linkProject('project', 'team', 'orphan');
+    await expect(runSync({ direction: 'pull', cwd: project, quiet: true })).rejects.toThrow(/could not fetch Squad state from 'origin'/);
+  });
+
   it('syncs the team repo for a linked squad in a monorepo subfolder', { timeout: 60_000 }, async () => {
     const remote = bareTeam();
     const team = cloneTeam(remote, 'team');

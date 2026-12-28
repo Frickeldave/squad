@@ -5,7 +5,7 @@
  * Reads the hook event JSON on stdin and prints advisory JSON output. It never blocks: any error
  * prints nothing and exits 0, so a broken hook cannot stop a session.
  */
-import { resolveSquadState } from '@bradygaster/squad-sdk';
+import { projectRepoRoot, resolveSquadPaths } from '@bradygaster/squad-sdk/resolution';
 import { CLAUDE_HOOK_EVENTS, runClaudeHook } from '@bradygaster/squad-sdk/client';
 import { getPackageVersion } from '../core/version.js';
 
@@ -39,14 +39,14 @@ export async function runHookCommand(args: string[]): Promise<number> {
     const raw = await readStdin();
     const input = raw.trim() ? (JSON.parse(raw) as Record<string, unknown>) : {};
     const start = process.env['CLAUDE_PROJECT_DIR'] || (typeof input['cwd'] === 'string' ? input['cwd'] : '') || process.cwd();
-    // Paths only: a hook never fetches a linked team's published state, so an unreachable or slow
-    // remote can't drop its warnings or stall the agent turn.
-    const state = resolveSquadState(start, undefined, { adoptPublishedState: false });
-    if (!state) return 0;
+    // Paths only: the hook reads no backend state, so an unreachable remote or a team repo that
+    // can't hold state doesn't drop its warnings or stall the agent turn.
+    const paths = resolveSquadPaths(start);
+    if (!paths) return 0;
     const out = runClaudeHook(event, input, {
-      root: state.repoRoot,
-      teamAbs: state.paths.teamSquadDir,
-      projectAbs: state.paths.projectDir,
+      root: projectRepoRoot(start, paths),
+      teamAbs: paths.teamSquadDir,
+      projectAbs: paths.projectDir,
       version: getPackageVersion(),
       source: rest.includes('--plugin') ? 'plugin' : 'project',
     });

@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { commitCastingRegistryPair } from '../packages/squad-sdk/src/casting/durable-registry.js';
 
@@ -22,6 +22,8 @@ let tmp: string;
 let repo: string;
 let configHome: string;
 let sharedHooks: string;
+let stubCalls: string;
+let developerCalls: string;
 const savedEnv = new Map<string, string | undefined>();
 
 /**
@@ -31,14 +33,19 @@ const savedEnv = new Map<string, string | undefined>();
  * file, and the template dir is empty. Otherwise an absolute core.hooksPath or a hook template
  * from the developer's setup would make init and upgrade write hooks outside this test, and the
  * fixture under .git/hooks wouldn't be the hook git runs.
+ *
+ * The installed post-commit hook runs whichever `squad` is first on PATH, so a stub comes first:
+ * a commit here must never start the developer's own CLI.
  */
 function isolatedEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(process.env)) {
-    if (!/^GIT_/i.test(name)) env[name] = value;
+    // PATH is spelled Path on Windows; keep a single one.
+    if (!/^GIT_/i.test(name) && !/^PATH$/i.test(name)) env[name] = value;
   }
   return {
     ...env,
+    PATH: [join(tmp, 'stub-bin'), process.env['PATH'] ?? ''].join(delimiter),
     GIT_CONFIG_GLOBAL: join(tmp, 'empty.gitconfig'),
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_TEMPLATE_DIR: join(tmp, 'empty-template'),
@@ -53,8 +60,20 @@ function setInherited(name: string, value: string): void {
   process.env[name] = value;
 }
 
+/** Bounded, so a prompt or a stuck hook fails the test instead of hanging the run. */
 const git = (...args: string[]) =>
-  execFileSync('git', args, { cwd: repo, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], env: isolatedEnv() }).trim();
+  execFileSync('git', args, {
+    cwd: repo, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000, killSignal: 'SIGKILL',
+    env: isolatedEnv({ GIT_TERMINAL_PROMPT: '0' }),
+  }).trim();
+
+/** A `squad` command in `dir` that only records its arguments in `log`. */
+function recordingSquad(dir: string, log: string): void {
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'squad'), `#!/bin/sh\necho "$*" >> '${log.replace(/\\/g, '/')}'\n`, { mode: 0o755 });
+}
+
+const calls = (log: string) => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []);
 
 async function squad(...args: string[]): Promise<void> {
   await execFileAsync('node', [cliEntry, ...args], {
@@ -68,6 +87,7 @@ async function squad(...args: string[]): Promise<void> {
       XDG_CONFIG_HOME: configHome,
     }),
     timeout: 120_000,
+    killSignal: 'SIGKILL',
     maxBuffer: 16 * 1024 * 1024,
   });
 }
@@ -103,6 +123,8 @@ beforeEach(() => {
   mkdirSync(configHome, { recursive: true });
   writeFileSync(join(tmp, 'empty.gitconfig'), '');
   mkdirSync(join(tmp, 'empty-template'));
+  stubCalls = join(tmp, 'stub-calls.log');
+  recordingSquad(join(tmp, 'stub-bin'), stubCalls);
   // Stand in for a developer whose setup points every repo at shared hooks, through each way git
   // takes config and templates from the environment. All of it is disposable, inside tmp.
   sharedHooks = join(tmp, 'shared-hooks');
@@ -118,6 +140,9 @@ beforeEach(() => {
   mkdirSync(join(developerTemplate, 'hooks'), { recursive: true });
   writeFileSync(join(developerTemplate, 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   setInherited('GIT_TEMPLATE_DIR', developerTemplate);
+  developerCalls = join(tmp, 'developer-calls.log');
+  recordingSquad(join(tmp, 'developer-bin'), developerCalls);
+  setInherited('PATH', [join(tmp, 'developer-bin'), process.env['PATH'] ?? ''].join(delimiter));
   git('init', '-q');
   git('config', 'user.name', 'Test');
   git('config', 'user.email', 'test@example.com');
@@ -177,5 +202,8 @@ describe('squad upgrade refreshes a legacy two-layer pre-commit hook (#2172)', (
 
     // The developer's shared hooks were never touched.
     expect(readdirSync(sharedHooks)).toEqual([]);
+    // The post-commit hook ran the stub, never the developer's squad.
+    expect(calls(stubCalls)).toContain('sync --quiet');
+    expect(calls(developerCalls)).toEqual([]);
   });
 });

@@ -13,6 +13,8 @@
  * Stored state that exists but can't be read is an error, never an empty
  * value: read as empty, the next write would replace every entry.
  * test/state-backend-silent-catches.test.ts enforces this.
+ * `git ls-tree` always gets --full-tree: without it, git lists relative to the cwd, so from a
+ * subdirectory of the repository every stored tree would look empty.
  *
  * @module state-backend
  */
@@ -117,6 +119,8 @@ export class GitExecError extends Error {
   }
 }
 
+const STATE_REPAIR_GUIDE = 'https://github.com/github/squad/blob/dev/docs/src/content/docs/features/state-backends.md#inspecting-state';
+
 /**
  * Thrown when stored state exists but can't be read as Squad state, for example
  * a git-notes blob that is not a JSON object of strings. Squad then neither reads
@@ -130,9 +134,17 @@ export class StateBackendCorruptionError extends Error {
     public readonly location: string,
     public readonly reason: string,
     public readonly hint: string,
+    options?: ErrorOptions,
   ) {
-    super(`Unreadable Squad state at ${location}: ${reason}. Squad will not read or overwrite it. ${hint}`);
+    super(`Unreadable Squad state at ${location}: ${reason}. Squad will not read or overwrite it. ${hint}`, options);
   }
+}
+
+/** The line of git's own error output that says what went wrong: one line, printable, bounded. */
+function gitFailureSummary(err: GitExecError): string {
+  const lines = err.stderr.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const line = lines.find((l) => /^(fatal|error):/.test(l)) ?? lines[0] ?? 'git failed';
+  return line.replace(/[^\x20-\x7e]/g, '?').slice(0, 200);
 }
 
 /**
@@ -591,24 +603,22 @@ export class GitNotesBackend implements StateBackend {
    * note (on the root commit), so the path is just `<refSha>:<anchor>`.
    */
   private loadBlobAt(refSha: string | null): Record<string, string> {
-    if (!refSha) return {};
+    // No prototype: a key such as `__proto__` or `constructor` is an ordinary entry.
+    if (!refSha) return Object.create(null) as Record<string, string>;
     const anchor = this.rootCommit();
     const location = `refs/notes/${this.ref} (commit ${refSha.slice(0, 12)}, note on root commit ${anchor.slice(0, 12)})`;
-    // Recovery, not deletion: the notes ref is a commit history, so earlier versions survive, and
-    // squad sync force-fetches a pushed ref, so a repair must be pushed before the next sync. The
-    // backup goes outside refs/notes/, which sync fetches and pushes. A mirror is rebuilt from its
-    // orphan branch instead: an older version would bring back keys deleted while it was unreadable.
-    const backup = `stop Squad sessions and sync hooks in this clone, back up the ref outside refs/notes/ ` +
-      `("git update-ref refs/squad-backup/notes-${this.ref}-${refSha.slice(0, 12)} ${refSha}")`;
-    const push = `If the ref was pushed, push the repaired ref before the next squad sync, which fetches the remote copy back. ` +
-      `See "Inspecting State" in the state backends guide.`;
-    const hint = this.mirrorOf
-      ? `This ref only mirrors the '${this.mirrorOf}' branch, which still holds the full state. In ${this.cwd}, ${backup}, ` +
-        `then rebuild the note from one commit of '${this.mirrorOf}' (one entry per file, plus any key only the notes ` +
-        `ever had) and add it on ${anchor} ("git notes --ref=${this.ref} add -f -F <file> ${anchor}"). Don't restore ` +
-        `an older version of the note. ${push}`
-      : `In ${this.cwd}, ${backup}, find the last good version ("git log refs/notes/${this.ref}", then ` +
-        `"git show <commit>:${anchor}"), and re-add it as a new note ("git notes --ref=${this.ref} add -f -F <file> ${anchor}"). ${push}`;
+    // Recovery, not deletion: the notes ref is a commit history, so earlier versions survive. The
+    // newest readable one isn't necessarily complete (before #1211 a write after damage kept only its
+    // own key), and for a mirror it can bring back deleted keys, so point at the script that knows both.
+    const mirrored = this.mirrorOf !== undefined
+      && gitExecMaybeMissing(['rev-parse', '--verify', `refs/heads/${this.mirrorOf}`], this.cwd) !== null;
+    const hint = (mirrored
+      ? `This ref only mirrors the '${this.mirrorOf}' branch, which still holds the full state. `
+      : `The notes history (git log refs/notes/${this.ref}) still holds earlier versions. `) +
+      `Stop Squad sessions and sync hooks in ${this.cwd}, then run the repair script from "Inspecting State" there: ` +
+      `${STATE_REPAIR_GUIDE}. It ${mirrored ? `rebuilds the note from '${this.mirrorOf}'` : 'rebuilds the note from its readable versions'} ` +
+      `and backs up the ref first. Don't put back an older version by hand: it can lack entries or bring back deleted ones. ` +
+      `If the ref was pushed, push the repaired ref before the next squad sync.`;
     const raw = gitExecMaybeMissing(['show', `${refSha}:${anchor}`], this.cwd, false);
     if (raw === null) {
       // No note on the anchor. That is empty state only if the notes tree is empty too: in a
@@ -617,11 +627,14 @@ export class GitNotesBackend implements StateBackend {
       // Only a tree that lists nothing is empty state; one that can't be read is not.
       let notes: string;
       try {
-        notes = gitExecOrThrow(['ls-tree', '--name-only', refSha], this.cwd);
-      } catch {
-        throw new StateBackendCorruptionError(location, "the ref's notes tree can't be read", hint);
+        notes = gitExecOrThrow(['ls-tree', '--full-tree', '--name-only', refSha], this.cwd);
+      } catch (err: unknown) {
+        // Git ran and couldn't read the tree. Anything else (git didn't start, no permission) is an
+        // ordinary failure, not damaged state, and restoring a note wouldn't fix it.
+        if (!(err instanceof GitExecError) || !err.stderr.trim() || /permission denied/i.test(err.stderr)) throw err;
+        throw new StateBackendCorruptionError(location, `the ref's notes tree can't be read (${gitFailureSummary(err)})`, hint, { cause: err });
       }
-      if (!notes) return {};
+      if (!notes) return Object.create(null) as Record<string, string>;
       const shallow = gitExecMaybeMissing(['rev-parse', '--is-shallow-repository'], this.cwd) === 'true';
       if (shallow) {
         // The cached anchor is the shallow boundary: forget it, so a retry after unshallowing finds the real root.
@@ -649,7 +662,7 @@ export class GitNotesBackend implements StateBackend {
     if (notStrings > 0) {
       throw new StateBackendCorruptionError(location, `${notStrings} of ${entries.length} entries are not strings`, hint);
     }
-    return parsed as Record<string, string>;
+    return Object.assign(Object.create(null), parsed) as Record<string, string>;
   }
 
   /** Convenience reader at the live ref tip (used for read-only operations). */
@@ -915,7 +928,7 @@ export class OrphanBranchBackend implements StateBackend {
     return this.breaker.execute(() => {
       const key = normalizeKey(relativeDir);
       const target = key ? `${this.branch}:${key}` : `${this.branch}:`;
-      const result = gitExecMaybeMissing(['ls-tree', '--name-only', target], this.cwd);
+      const result = gitExecMaybeMissing(['ls-tree', '--full-tree', '--name-only', target], this.cwd);
       if (!result) return [];
       return result.split('\n').filter(Boolean);
     }, `orphan:list(${relativeDir})`);
@@ -1106,7 +1119,7 @@ export class OrphanBranchBackend implements StateBackend {
   private removeFromTree(baseTree: string, pathSegments: string[]): string {
     if (pathSegments.length === 0) throw new Error('orphan backend: empty path segments');
     if (pathSegments.length === 1) {
-      const listing = gitExecMaybeMissing(['ls-tree', baseTree], this.cwd) ?? '';
+      const listing = gitExecMaybeMissing(['ls-tree', '--full-tree', baseTree], this.cwd) ?? '';
       const lines = listing.split('\n').filter(Boolean);
       const filtered = lines.filter((line) => {
         const match = line.match(/^(\d+)\s+(blob|tree)\s+([a-f0-9]+)\t(.+)$/);
@@ -1123,9 +1136,9 @@ export class OrphanBranchBackend implements StateBackend {
     const subTreeHash = this.getSubtreeHash(baseTree, dir!);
     if (!subTreeHash) return baseTree;
     const childTree = this.removeFromTree(subTreeHash, rest);
-    const childListing = gitExecMaybeMissing(['ls-tree', childTree], this.cwd);
+    const childListing = gitExecMaybeMissing(['ls-tree', '--full-tree', childTree], this.cwd);
     if (!childListing || childListing.length === 0) {
-      const listing = gitExecMaybeMissing(['ls-tree', baseTree], this.cwd) ?? '';
+      const listing = gitExecMaybeMissing(['ls-tree', '--full-tree', baseTree], this.cwd) ?? '';
       const lines = listing.split('\n').filter(Boolean);
       const filtered = lines.filter((line) => {
         const match = line.match(/^(\d+)\s+(blob|tree)\s+([a-f0-9]+)\t(.+)$/);
@@ -1159,7 +1172,7 @@ export class OrphanBranchBackend implements StateBackend {
   }
 
   private getSubtreeHash(treeHash: string, name: string): string | null {
-    const listing = gitExecMaybeMissing(['ls-tree', treeHash], this.cwd);
+    const listing = gitExecMaybeMissing(['ls-tree', '--full-tree', treeHash], this.cwd);
     if (!listing) return null;
     for (const line of listing.split('\n')) {
       const match = line.match(/^(\d+)\s+(blob|tree)\s+([a-f0-9]+)\t(.+)$/);
@@ -1169,7 +1182,7 @@ export class OrphanBranchBackend implements StateBackend {
   }
 
   private replaceEntry(treeHash: string, name: string, mode: string, type: string, hash: string): string {
-    const listing = gitExecMaybeMissing(['ls-tree', treeHash], this.cwd) ?? '';
+    const listing = gitExecMaybeMissing(['ls-tree', '--full-tree', treeHash], this.cwd) ?? '';
     const lines = listing.split('\n').filter(Boolean);
     const filtered = lines.filter((line) => {
       const match = line.match(/^(\d+)\s+(blob|tree)\s+([a-f0-9]+)\t(.+)$/);

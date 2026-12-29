@@ -12,7 +12,7 @@ exports[`host projection regression guards (#2438) > guard 1: the Copilot projec
   ".github/skills/cross-squad-communication/SKILL.md": "c8d7744cd194cf070ba53537586b6a4f19dfe09024b6cc18ffd85bd65f5aed70",
   ".github/skills/cross-squad/SKILL.md": "8f62616ee39835c8e2954cb9327cf813cf1c6d5f6d8652773c82f042aa076270",
   ".github/skills/error-recovery/SKILL.md": "a6bc62ea076cfbbd61b8348fc269014a87400c7b69c8d7cb14c1469f0ce87977",
-  ".github/skills/git-workflow/SKILL.md": "b85373cb599d07bd13bf52939e9167df1cf5b1d16cb23d8913148afac7d6f50b",
+  ".github/skills/git-workflow/SKILL.md": "f96b1618b13b3561f927e82b5e5c8e12b631f295937d542ff82bbeac258639c5",
   ".github/skills/iterative-retrieval/SKILL.md": "a1ac94cbaed7ddbf49cc452f4045521d33a0303458c63c356bd523941ee4f22c",
   ".github/skills/reflect/SKILL.md": "56a68807c843c9d4c1ab837ce8c91c5469c595443b626c34aabaf820732aeaba",
   ".github/skills/reviewer-protocol/SKILL.md": "c262486a165fc9f5749c4ab96042dc6e549b43ad8a2d40a5b2ba05a79b4ea8fc",

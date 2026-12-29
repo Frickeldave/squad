@@ -468,6 +468,33 @@ function writeFiles(cwd: string, files: GeneratedFile[], stateDir?: string): Bui
   return { files, written, skipped, drifted };
 }
 
+/** Windows can transiently refuse to replace a file that another process (AV, editor) has open. */
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+/**
+ * Write `content` to a sibling temp file, then rename it over `absPath`, so an
+ * interrupted rebuild leaves each file fully old or fully new, never truncated.
+ */
+async function writeFileAtomic(storage: FSStorageProvider, absPath: string, content: string): Promise<void> {
+  const tmpPath = `${absPath}.${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.tmp`;
+  await storage.write(tmpPath, content);
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fs.promises.rename(tmpPath, absPath);
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (attempt >= 4 || !code || !RENAME_RETRY_CODES.has(code)) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+      }
+    }
+  } catch (err) {
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
 /** Non-blocking variant of {@link writeFiles} used by `--watch` rebuilds. */
 async function writeFilesAsync(cwd: string, files: GeneratedFile[], stateDir?: string): Promise<BuildResult> {
   const storage = new FSStorageProvider();
@@ -481,7 +508,7 @@ async function writeFilesAsync(cwd: string, files: GeneratedFile[], stateDir?: s
       continue;
     }
 
-    await storage.write(resolveOutputPath(cwd, file.relPath, stateDir), file.content);
+    await writeFileAtomic(storage, resolveOutputPath(cwd, file.relPath, stateDir), file.content);
     written++;
   }
 

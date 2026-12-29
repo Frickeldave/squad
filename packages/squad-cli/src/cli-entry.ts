@@ -76,6 +76,8 @@ Module._resolveFilename = function (request: string, parent: unknown, isMain: bo
 // that run first; these ensure the process never hangs if a command doesn't.
 // ---------------------------------------------------------------------------
 let _exitingOnSignal = false;
+const SHUTDOWN_GRACE_MS = 3_000;
+const SHUTDOWN_HOLD_CAP_MS = 5_000;
 function _handleTopLevelSignal(signal: 'SIGINT' | 'SIGTERM'): void {
   const code = signal === 'SIGINT' ? 130 : 143;
   if (_exitingOnSignal) {
@@ -84,10 +86,11 @@ function _handleTopLevelSignal(signal: 'SIGINT' | 'SIGTERM'): void {
   }
   _exitingOnSignal = true;
   // Allow in-flight cleanup handlers a brief window, then force exit once any
-  // held work (e.g. a build --watch rebuild mid-write) has settled.
+  // held work (e.g. a build --watch rebuild mid-write) has settled — but never
+  // wait longer than the hard cap, so one SIGTERM/SIGINT always ends the process.
   setTimeout(() => {
-    void settleHeldShutdownWork().then(() => process.exit(code));
-  }, 3_000).unref();
+    void settleHeldShutdownWork(SHUTDOWN_HOLD_CAP_MS).then(() => process.exit(code));
+  }, SHUTDOWN_GRACE_MS).unref();
 }
 process.on('SIGINT', () => _handleTopLevelSignal('SIGINT'));
 process.on('SIGTERM', () => _handleTopLevelSignal('SIGTERM'));

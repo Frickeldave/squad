@@ -933,7 +933,7 @@ await new Promise(() => {});`;
     const controller = new AbortController();
     const originalWriteFile = fs.promises.writeFile;
     const spy = vi.spyOn(fs.promises, 'writeFile').mockImplementation((async (...args: Parameters<typeof originalWriteFile>) => {
-      if (String(args[0]) === teamMdPath) {
+      if (String(args[0]).startsWith(teamMdPath)) {
         controller.abort();
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
@@ -1037,7 +1037,7 @@ import { syncBuiltinESMExports } from 'node:module';
 const original = fs.promises.writeFile;
 let fired = false;
 fs.promises.writeFile = async function (file, data, ...rest) {
-  if (!fired && String(file) === ${JSON.stringify(teamMdPath)}) {
+  if (!fired && String(file).startsWith(${JSON.stringify(teamMdPath)})) {
     fired = true;
     await original.call(this, file, String(data).slice(0, 10), ...rest);
     process.emit('SIGINT', 'SIGINT');
@@ -1074,6 +1074,71 @@ syncBuiltinESMExports();
     }
 
     expect(readFileSync(teamMdPath, 'utf-8')).toContain('Signal Team Updated');
+  }, 60_000);
+
+  it.skipIf(!existsSync(cliEntry))('exits within the hard cap after one SIGTERM even if a rebuild write never settles (#2537)', async () => {
+    const root = makeTmpDir();
+    const squadDir = scaffoldSquadDir(root);
+    const configPath = join(root, 'squad.config.js');
+    const teamMdPath = join(squadDir, 'team.md');
+    writeFileSync(configPath, makeWatchConfigJs('Hung Team Initial'), 'utf-8');
+
+    // Preload: the first rebuild write of team.md writes a truncated prefix, raises SIGTERM through
+    // the real CLI handlers, then never settles while holding a ref'd handle open.
+    const preloadPath = join(root, 'hung-write-preload.mjs');
+    writeFileSync(preloadPath, `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const original = fs.promises.writeFile;
+let fired = false;
+fs.promises.writeFile = async function (file, data, ...rest) {
+  if (!fired && String(file).startsWith(${JSON.stringify(teamMdPath)})) {
+    fired = true;
+    await original.call(this, file, String(data).slice(0, 10), ...rest);
+    process.stderr.write('HUNG_WRITE\\n');
+    process.emit('SIGTERM', 'SIGTERM');
+    setInterval(() => {}, 1_000);
+    return new Promise(() => {});
+  }
+  return original.call(this, file, data, ...rest);
+};
+syncBuiltinESMExports();
+`, 'utf-8');
+
+    const { spawn } = await import('node:child_process');
+    const { pathToFileURL } = await import('node:url');
+    const child = spawn(process.execPath, ['--import', pathToFileURL(preloadPath).href, cliEntry, 'build', '--watch'], {
+      cwd: root,
+      env: { ...process.env, NO_COLOR: '1', NODE_NO_WARNINGS: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let output = '';
+    let signalledAt = 0;
+    child.stdout.on('data', (chunk) => { output += String(chunk); });
+    child.stderr.on('data', (chunk) => {
+      output += String(chunk);
+      if (!signalledAt && output.includes('HUNG_WRITE')) signalledAt = Date.now();
+    });
+    const exited = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)));
+
+    let exitCode: number | null;
+    try {
+      await withTimeout(new Promise<void>((resolve) => {
+        const poll = setInterval(() => {
+          if (output.includes('Watching')) { clearInterval(poll); resolve(); }
+        }, 20);
+      }), `CLI never started watching:\n${output}`, 30_000);
+      writeFileSync(configPath, makeWatchConfigJs('Hung Team Updated'), 'utf-8');
+      // 3s grace + 5s hold cap, plus slack for a loaded CI runner.
+      exitCode = await withTimeout(exited, `CLI did not exit after one SIGTERM with a hung write:\n${output}`, 20_000);
+    } finally {
+      if (child.exitCode === null) child.kill('SIGKILL');
+    }
+
+    expect(signalledAt).toBeGreaterThan(0);
+    expect(exitCode).toBe(143);
+    expect(Date.now() - signalledAt).toBeLessThan(12_000);
+    // The write went to a temp file, so the forced exit left team.md whole (old content, not truncated).
+    expect(readFileSync(teamMdPath, 'utf-8')).toContain('Hung Team Initial');
   }, 60_000);
 
   it('performs no synchronous fs I/O during a rebuild (#2537)', async () => {

@@ -74,7 +74,16 @@ updates:
     commit-message:
       prefix: "deps"
     groups:
+      # OpenTelemetry's 0.x (sdk-node, OTLP exporters) and 1.x/2.x/3.x (api, core, sdk-*)
+      # packages depend on each other with tight @opentelemetry/api ranges. Bumping only some
+      # of them leaves an unresolvable tree (ERESOLVE, #2696), so all of them, including
+      # majors, update together in one PR.
+      opentelemetry:
+        patterns:
+          - "@opentelemetry/*"
       minor-patch:
+        exclude-patterns:
+          - "@opentelemetry/*"
         update-types:
           - "minor"
           - "patch"

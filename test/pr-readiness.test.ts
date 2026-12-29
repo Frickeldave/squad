@@ -1064,7 +1064,16 @@ describe('run()', () => {
     expect(changesetCheck.detail).toContain(detail);
   });
 
-  it('falls back to the snapshot base and labels when the initial PR read fails', async () => {
+  it.each([
+    {
+      failure: 'returns HTTP 503',
+      fail: async () => ({ ok: false, status: 503, headers: new Map([['link', '']]) }),
+    },
+    {
+      failure: 'is rejected',
+      fail: async () => { throw new TypeError('fetch failed'); },
+    },
+  ])('falls back to the snapshot base and labels when the initial PR read $failure', async ({ fail }) => {
     const mockFetch = createMockFetch({
       pr: { base: { ref: 'main' }, labels: [] },
       files: [{ filename: 'packages/squad-sdk/src/foo.ts' }],
@@ -1074,7 +1083,7 @@ describe('run()', () => {
     mockFetch.mockImplementation(async (url, opts) => {
       if (firstPrRead && /\/pulls\/\d+$/.test(url)) {
         firstPrRead = false;
-        return { ok: false, status: 503, headers: new Map([['link', '']]) };
+        return fail();
       }
       return respond(url, opts);
     });

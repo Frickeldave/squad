@@ -525,15 +525,20 @@ export async function run({ env = process.env, fetchFn = globalThis.fetch } = {}
   // Fetch PR data once (used for draft status, base, labels, and mergeability)
   let prData = null;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const prRes = await fetchFn(`${apiBase}/pulls/${prNumber}`, {
-      headers: apiHeaders,
-    });
-    if (prRes.ok) {
-      prData = await prRes.json();
-      if (prData.mergeable === null && attempt === 0) {
-        await new Promise((r) => setTimeout(r, 3000));
-        continue;
+    try {
+      const prRes = await fetchFn(`${apiBase}/pulls/${prNumber}`, {
+        headers: apiHeaders,
+      });
+      if (prRes.ok) {
+        prData = await prRes.json();
+        if (prData.mergeable === null && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 3000));
+          continue;
+        }
       }
+    } catch {
+      // A rejected read falls back to the event snapshot; keep any earlier
+      // successful read. The pre-write head check still fails closed.
     }
     break;
   }

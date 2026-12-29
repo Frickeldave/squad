@@ -823,7 +823,14 @@ export default {
     expect(rebuilds[0]).toContain('Burst Team 5');
   });
 
-  it('resolves only after an in-flight rebuild settles and writes nothing after abort (#2537)', async () => {
+  const waitFor = (check: () => boolean, message: string): Promise<void> =>
+    withTimeout(new Promise<void>((resolve) => {
+      const poll = setInterval(() => {
+        if (check()) { clearInterval(poll); resolve(); }
+      }, 5);
+    }), message);
+
+  it('abandons a slow in-flight config load on abort and writes nothing after it settles (#2537)', async () => {
     const root = makeTmpDir();
     const squadDir = scaffoldSquadDir(root);
     const configPath = join(root, 'squad.config.js');
@@ -852,28 +859,222 @@ globalThis.__squad2537Loaded = true;`;
       onRebuild: () => { rebuildCount++; },
     });
 
+    let loadedBeforeResolve: boolean | undefined;
+    try {
+      try {
+        await waitFor(() => !!state.__squad2537Started, 'Timed out waiting for rebuild to start');
+      } finally {
+        controller.abort();
+      }
+      await watchTask;
+      loadedBeforeResolve = state.__squad2537Loaded;
+      await waitFor(() => !!state.__squad2537Loaded, 'Timed out waiting for abandoned load to settle');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    } finally {
+      delete state.__squad2537Started;
+      delete state.__squad2537Loaded;
+    }
+
+    expect(loadedBeforeResolve).toBe(false);
+    expect(readFileSync(join(squadDir, 'team.md'), 'utf-8')).toContain('Abort Team Initial');
+    expect(rebuildCount).toBe(0);
+  });
+
+  it('resolves a bounded abort when the config load never settles (#2537)', async () => {
+    const root = makeTmpDir();
+    const squadDir = scaffoldSquadDir(root);
+    const configPath = join(root, 'squad.config.js');
+    writeFileSync(configPath, makeWatchConfigJs('Hang Team Initial'), 'utf-8');
+
+    const state = globalThis as typeof globalThis & { __squad2537Hanging?: boolean };
+    state.__squad2537Hanging = false;
+    const hangingPreamble = `globalThis.__squad2537Hanging = true;
+await new Promise(() => {});`;
+
+    const { runBuild: runCliBuild } = await import('../packages/squad-cli/src/cli/commands/build.js');
+    const controller = new AbortController();
+    let rebuildCount = 0;
+
+    const watchTask = runCliBuild(root, {
+      watch: true,
+      signal: controller.signal,
+      debounceMs: 25,
+      onWatchReady: () => {
+        setTimeout(() => {
+          writeFileSync(configPath, makeWatchConfigJs('Hang Team Updated', hangingPreamble), 'utf-8');
+        }, 40);
+      },
+      onRebuild: () => { rebuildCount++; },
+    });
+
+    try {
+      try {
+        await waitFor(() => !!state.__squad2537Hanging, 'Timed out waiting for hanging load to start');
+      } finally {
+        controller.abort();
+      }
+      await withTimeout(watchTask, 'Abort did not resolve while config load never settles', 1000);
+    } finally {
+      delete state.__squad2537Hanging;
+    }
+
+    expect(readFileSync(join(squadDir, 'team.md'), 'utf-8')).toContain('Hang Team Initial');
+    expect(rebuildCount).toBe(0);
+  });
+
+  it('waits for an in-progress rebuild write phase to finish before resolving on abort (#2537)', async () => {
+    const root = makeTmpDir();
+    const squadDir = scaffoldSquadDir(root);
+    const configPath = join(root, 'squad.config.js');
+    const teamMdPath = join(squadDir, 'team.md');
+    writeFileSync(configPath, makeWatchConfigJs('Write Team Initial'), 'utf-8');
+
+    const { runBuild: runCliBuild } = await import('../packages/squad-cli/src/cli/commands/build.js');
+    const controller = new AbortController();
+    const originalWriteFile = fs.promises.writeFile;
+    const spy = vi.spyOn(fs.promises, 'writeFile').mockImplementation((async (...args: Parameters<typeof originalWriteFile>) => {
+      if (String(args[0]) === teamMdPath) {
+        controller.abort();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      return originalWriteFile(...args);
+    }) as never);
+    syncBuiltinESMExports();
+
+    try {
+      await runCliBuild(root, {
+        watch: true,
+        signal: controller.signal,
+        debounceMs: 25,
+        onWatchReady: () => {
+          setTimeout(() => {
+            writeFileSync(configPath, makeWatchConfigJs('Write Team Updated'), 'utf-8');
+          }, 40);
+        },
+      });
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+
+    expect(readFileSync(teamMdPath, 'utf-8')).toContain('Write Team Updated');
+  });
+
+  it('does not miss an abort that fires while watch startup is still reconciling (#2537)', async () => {
+    const root = makeTmpDir();
+    const squadDir = scaffoldSquadDir(root);
+    const configPath = join(root, 'squad.config.js');
+    writeFileSync(configPath, makeWatchConfigJs('Startup Abort Team'), 'utf-8');
+
+    const { runBuild: runCliBuild } = await import('../packages/squad-cli/src/cli/commands/build.js');
+    const controller = new AbortController();
+    const originalReadFile = fs.promises.readFile;
+    // Abort on the first config read after the initial build wrote its output — i.e. during watch startup.
+    const spy = vi.spyOn(fs.promises, 'readFile').mockImplementation(((...args: Parameters<typeof originalReadFile>) => {
+      if (String(args[0]) === configPath && existsSync(join(squadDir, 'team.md'))) controller.abort();
+      return originalReadFile(...args);
+    }) as never);
+    syncBuiltinESMExports();
+
+    try {
+      await withTimeout(runCliBuild(root, { watch: true, signal: controller.signal, debounceMs: 25 }),
+        'Abort during watch startup left runBuild pending', 2000);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+      controller.abort();
+    }
+    expect(controller.signal.aborted).toBe(true);
+  });
+
+  it('rebuilds when the config is saved between the initial load and watcher registration (#2537)', async () => {
+    const root = makeTmpDir();
+    const squadDir = scaffoldSquadDir(root);
+    const configPath = join(root, 'squad.config.js');
+    // On its first import the config rewrites itself, modelling a save that lands after the
+    // initial build read the config but before the watcher exists (so no fs event fires).
+    const selfSave = `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(configPath)}, ${JSON.stringify(makeWatchConfigJs('Gap Team Saved'))});`;
+    writeFileSync(configPath, makeWatchConfigJs('Gap Team Initial', selfSave), 'utf-8');
+
+    const { runBuild: runCliBuild } = await import('../packages/squad-cli/src/cli/commands/build.js');
+    const controller = new AbortController();
+    let resolveRebuild!: () => void;
+    const rebuilt = new Promise<void>((resolve) => { resolveRebuild = resolve; });
+
+    const watchTask = runCliBuild(root, {
+      watch: true,
+      signal: controller.signal,
+      debounceMs: 25,
+      onWatchReady: () => {
+        expect(readFileSync(join(squadDir, 'team.md'), 'utf-8')).toContain('Gap Team Initial');
+      },
+      onRebuild: () => resolveRebuild(),
+    });
+
+    try {
+      await withTimeout(rebuilt, 'Save during watch startup was never rebuilt');
+    } finally {
+      controller.abort();
+      await watchTask;
+    }
+    expect(readFileSync(join(squadDir, 'team.md'), 'utf-8')).toContain('Gap Team Saved');
+  });
+
+  const cliEntry = join(process.cwd(), 'packages', 'squad-cli', 'dist', 'cli-entry.js');
+  it.skipIf(!existsSync(cliEntry))('lets an in-progress rebuild write finish before the CLI signal watchdog exits (#2537)', async () => {
+    const root = makeTmpDir();
+    const squadDir = scaffoldSquadDir(root);
+    const configPath = join(root, 'squad.config.js');
+    const teamMdPath = join(squadDir, 'team.md');
+    writeFileSync(configPath, makeWatchConfigJs('Signal Team Initial'), 'utf-8');
+
+    // Preload: the first rebuild write of team.md writes a truncated prefix, raises SIGINT through
+    // the real CLI handlers, then stalls past the 3s watchdog before completing the write.
+    const preloadPath = join(root, 'slow-write-preload.mjs');
+    writeFileSync(preloadPath, `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const original = fs.promises.writeFile;
+let fired = false;
+fs.promises.writeFile = async function (file, data, ...rest) {
+  if (!fired && String(file) === ${JSON.stringify(teamMdPath)}) {
+    fired = true;
+    await original.call(this, file, String(data).slice(0, 10), ...rest);
+    process.emit('SIGINT', 'SIGINT');
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+  }
+  return original.call(this, file, data, ...rest);
+};
+syncBuiltinESMExports();
+`, 'utf-8');
+
+    const { spawn } = await import('node:child_process');
+    const { pathToFileURL } = await import('node:url');
+    const child = spawn(process.execPath, ['--import', pathToFileURL(preloadPath).href, cliEntry, 'build', '--watch'], {
+      cwd: root,
+      env: { ...process.env, NO_COLOR: '1', NODE_NO_WARNINGS: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let output = '';
+    child.stdout.on('data', (chunk) => { output += String(chunk); });
+    child.stderr.on('data', (chunk) => { output += String(chunk); });
+    const exited = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)));
+
     try {
       await withTimeout(new Promise<void>((resolve) => {
         const poll = setInterval(() => {
-          if (state.__squad2537Started) { clearInterval(poll); resolve(); }
-        }, 5);
-      }), 'Timed out waiting for rebuild to start');
+          if (output.includes('Watching')) { clearInterval(poll); resolve(); }
+        }, 20);
+      }), `CLI never started watching:\n${output}`, 30_000);
+      expect(readFileSync(teamMdPath, 'utf-8')).toContain('Signal Team Initial');
+      writeFileSync(configPath, makeWatchConfigJs('Signal Team Updated'), 'utf-8');
+      await withTimeout(exited, `CLI did not exit after SIGINT:\n${output}`, 15_000);
     } finally {
-      controller.abort();
+      if (child.exitCode === null) child.kill('SIGKILL');
     }
-    await watchTask;
-    const loadedBeforeResolve = state.__squad2537Loaded;
-    delete state.__squad2537Started;
-    delete state.__squad2537Loaded;
 
-    expect(loadedBeforeResolve).toBe(true);
-    const teamMd = readFileSync(join(squadDir, 'team.md'), 'utf-8');
-    expect(teamMd).toContain('Abort Team Initial');
-
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(readFileSync(join(squadDir, 'team.md'), 'utf-8')).toBe(teamMd);
-    expect(rebuildCount).toBe(0);
-  });
+    expect(readFileSync(teamMdPath, 'utf-8')).toContain('Signal Team Updated');
+  }, 60_000);
 
   it('performs no synchronous fs I/O during a rebuild (#2537)', async () => {
     const root = makeTmpDir();

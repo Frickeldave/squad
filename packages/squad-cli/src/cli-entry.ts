@@ -83,8 +83,11 @@ function _handleTopLevelSignal(signal: 'SIGINT' | 'SIGTERM'): void {
     process.exit(code);
   }
   _exitingOnSignal = true;
-  // Allow in-flight cleanup handlers a brief window, then force exit
-  setTimeout(() => process.exit(code), 3_000).unref();
+  // Allow in-flight cleanup handlers a brief window, then force exit once any
+  // held work (e.g. a build --watch rebuild mid-write) has settled.
+  setTimeout(() => {
+    void settleHeldShutdownWork().then(() => process.exit(code));
+  }, 3_000).unref();
 }
 process.on('SIGINT', () => _handleTopLevelSignal('SIGINT'));
 process.on('SIGTERM', () => _handleTopLevelSignal('SIGTERM'));
@@ -93,6 +96,7 @@ import { FSStorageProvider, JsonFileParseError, resolveSquadState } from '@brady
 import type { SquadStateContext, StateBackendType } from '@bradygaster/squad-sdk';
 import path from 'node:path';
 import { fatal, fatalNoSquad, SquadError } from './cli/core/errors.js';
+import { settleHeldShutdownWork } from './cli/core/shutdown-guard.js';
 import { BOLD, RESET, DIM, RED, GREEN, YELLOW } from './cli/core/output.js';
 import { runInit } from './cli/core/init.js';
 import { runCost } from './cli/commands/cost.js';

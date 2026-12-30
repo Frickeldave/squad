@@ -2,7 +2,7 @@ import { compileFunction, createContext } from 'node:vm';
 import { createRequire } from 'node:module';
 import { posix } from 'node:path';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { fetchPinnedRuntimeFile } from './gh-aw-pinned-runtime.js';
+import { fetchPinnedRuntimeFile, pinnedRuntimeDeadline } from './gh-aw-pinned-runtime.js';
 
 export const DIAGNOSTIC_RUNTIME_SHA = '16b430146d5d5646eccef5a1ceb72152333b18b9';
 const requireNode = createRequire(import.meta.url);
@@ -15,12 +15,14 @@ const entrypoints = [
 /** Fetch the real pinned handler closure, including its templates, without executing network clients. */
 export async function fetchDiagnosticRuntime(extraEntrypoints: string[] = []) {
   const sources = new Map<string, string>();
+  // Dependency batches run sequentially, so they share one retry budget.
+  const deadline = pinnedRuntimeDeadline();
   let pending = [...entrypoints, ...extraEntrypoints].map(name => `js/${name}`);
   while (pending.length) {
     const batch = [...new Set(pending)].filter(name => !sources.has(name));
     pending = [];
     await Promise.all(batch.map(async name => {
-      sources.set(name, await fetchPinnedRuntimeFile(DIAGNOSTIC_RUNTIME_SHA, name.replace(/^prompts\//, 'md/')));
+      sources.set(name, await fetchPinnedRuntimeFile(DIAGNOSTIC_RUNTIME_SHA, name.replace(/^prompts\//, 'md/'), { deadline }));
     }));
     for (const name of batch.filter(name => name.endsWith('.cjs'))) {
       const source = sources.get(name)!;

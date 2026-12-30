@@ -2,7 +2,7 @@
  * `squad lockout`: record reviewer-lockout transitions (governance-review v0.1 §6) in
  * `<squadDir>/governance/lockouts.json`, which the Claude Code PreToolUse hook reads.
  */
-import { resolveSquadState } from '@bradygaster/squad-sdk';
+import { resolveSquadPaths } from '@bradygaster/squad-sdk/resolution';
 import {
   LockoutError,
   approveRevision,
@@ -47,12 +47,13 @@ export async function runLockoutCommand(startDir: string, args: string[]): Promi
     console.log(USAGE);
     return cmd ? 0 : 1;
   }
-  const state = resolveSquadState(startDir);
-  if (!state) {
+  // Lockouts are files in the team's squad dir, not backend state: they need no remote.
+  const paths = resolveSquadPaths(startDir);
+  if (!paths) {
     console.error('No squad found. Run `squad init` first.');
     return 1;
   }
-  const team = state.paths.teamSquadDir;
+  const team = paths.teamSquadDir;
   try {
     const roster = lockoutRoster(team);
     if (cmd === 'status') {

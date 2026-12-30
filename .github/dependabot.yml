@@ -58,7 +58,10 @@ updates:
         update-types:
           - "version-update:semver-major"
 
-  # npm — root workspace (vitest, typescript, shared tooling)
+  # npm — root workspace. packages/* are npm workspaces that share the root
+  # package-lock.json, so their updates come from this entry, which edits each
+  # workspace package.json together with the lockfile. Separate per-package
+  # entries produce manifest-only PRs that fail `npm ci`.
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
@@ -66,48 +69,21 @@ updates:
       day: "monday"
       time: "08:00"
       timezone: "Etc/UTC"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 10
     labels: ["dependencies"]
     commit-message:
       prefix: "deps"
     groups:
+      # OpenTelemetry's 0.x (sdk-node, OTLP exporters) and 1.x/2.x/3.x (api, core, sdk-*)
+      # packages depend on each other with tight @opentelemetry/api ranges. Bumping only some
+      # of them leaves an unresolvable tree (ERESOLVE, #2696), so all of them, including
+      # majors, update together in one PR.
+      opentelemetry:
+        patterns:
+          - "@opentelemetry/*"
       minor-patch:
-        update-types:
-          - "minor"
-          - "patch"
-
-  # npm — Squad CLI package
-  - package-ecosystem: "npm"
-    directory: "/packages/squad-cli"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "08:00"
-      timezone: "Etc/UTC"
-    open-pull-requests-limit: 5
-    labels: ["dependencies"]
-    commit-message:
-      prefix: "deps"
-    groups:
-      minor-patch:
-        update-types:
-          - "minor"
-          - "patch"
-
-  # npm — Squad SDK package
-  - package-ecosystem: "npm"
-    directory: "/packages/squad-sdk"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "08:00"
-      timezone: "Etc/UTC"
-    open-pull-requests-limit: 5
-    labels: ["dependencies"]
-    commit-message:
-      prefix: "deps"
-    groups:
-      minor-patch:
+        exclude-patterns:
+          - "@opentelemetry/*"
         update-types:
           - "minor"
           - "patch"

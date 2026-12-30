@@ -76,6 +76,8 @@ Module._resolveFilename = function (request: string, parent: unknown, isMain: bo
 // that run first; these ensure the process never hangs if a command doesn't.
 // ---------------------------------------------------------------------------
 let _exitingOnSignal = false;
+const SHUTDOWN_GRACE_MS = 3_000;
+const SHUTDOWN_HOLD_CAP_MS = 5_000;
 function _handleTopLevelSignal(signal: 'SIGINT' | 'SIGTERM'): void {
   const code = signal === 'SIGINT' ? 130 : 143;
   if (_exitingOnSignal) {
@@ -83,16 +85,21 @@ function _handleTopLevelSignal(signal: 'SIGINT' | 'SIGTERM'): void {
     process.exit(code);
   }
   _exitingOnSignal = true;
-  // Allow in-flight cleanup handlers a brief window, then force exit
-  setTimeout(() => process.exit(code), 3_000).unref();
+  // Allow in-flight cleanup handlers a brief window, then force exit once any
+  // held work (e.g. a build --watch rebuild mid-write) has settled — but never
+  // wait longer than the hard cap, so one SIGTERM/SIGINT always ends the process.
+  setTimeout(() => {
+    void settleHeldShutdownWork(SHUTDOWN_HOLD_CAP_MS).then(() => process.exit(code));
+  }, SHUTDOWN_GRACE_MS).unref();
 }
 process.on('SIGINT', () => _handleTopLevelSignal('SIGINT'));
 process.on('SIGTERM', () => _handleTopLevelSignal('SIGTERM'));
 
-import { FSStorageProvider, resolveSquadState } from '@bradygaster/squad-sdk';
+import { FSStorageProvider, JsonFileParseError, resolveSquadState } from '@bradygaster/squad-sdk';
 import type { SquadStateContext, StateBackendType } from '@bradygaster/squad-sdk';
 import path from 'node:path';
 import { fatal, fatalNoSquad, SquadError } from './cli/core/errors.js';
+import { settleHeldShutdownWork } from './cli/core/shutdown-guard.js';
 import { BOLD, RESET, DIM, RED, GREEN, YELLOW } from './cli/core/output.js';
 import { runInit } from './cli/core/init.js';
 import { runCost } from './cli/commands/cost.js';
@@ -372,8 +379,8 @@ async function main(): Promise<void> {
       }
       const { writeRemoteConfig } = await import('./cli/commands/init-remote.js');
       const dest = process.cwd();
-      writeRemoteConfig(dest, teamPath);
-      await runInit(dest, { clients: initClients, claudePlugin: initClaudePlugin });
+      const { stateBackend: remoteStateBackend } = writeRemoteConfig(dest, teamPath);
+      await runInit(dest, { clients: initClients, claudePlugin: initClaudePlugin, stateBackend: remoteStateBackend });
       return;
     }
 
@@ -388,7 +395,7 @@ async function main(): Promise<void> {
     // Parse --state-backend flag for init
     const sbIdx = args.indexOf('--state-backend');
     const initStateBackend = (sbIdx !== -1 && args[sbIdx + 1]) ? args[sbIdx + 1] : undefined;
-    runInit(dest, { includeWorkflows: !noWorkflows, sdk, roles, stateBackend: initStateBackend, mcpFrontmatter, clients: initClients, claudePlugin: initClaudePlugin, includeVscodeDefault: !noVscodeDefault }).then(async () => {
+    await runInit(dest, { includeWorkflows: !noWorkflows, sdk, roles, stateBackend: initStateBackend, mcpFrontmatter, clients: initClients, claudePlugin: initClaudePlugin, includeVscodeDefault: !noVscodeDefault }).then(async () => {
       if (presetName) {
         const { seedBuiltinPresets, applyPreset } = await import('@bradygaster/squad-sdk/presets');
         const { resolvePresetsDir, ensureSquadHome } = await import('@bradygaster/squad-sdk/resolution');
@@ -1160,8 +1167,8 @@ async function main(): Promise<void> {
       fatal('Usage: squad init-remote <team-repo-path>');
     }
     const dest = process.cwd();
-    writeRemoteConfig(dest, teamPath);
-    await runInit(dest);
+    const { stateBackend: remoteStateBackend } = writeRemoteConfig(dest, teamPath);
+    await runInit(dest, { stateBackend: remoteStateBackend });
     return;
   }
 
@@ -1249,7 +1256,7 @@ async function main(): Promise<void> {
 }
 
 main().catch(err => {
-  if (err instanceof SquadError) {
+  if (err instanceof SquadError || err instanceof JsonFileParseError) {
     console.error(`${RED}✗${RESET} ${err.message}`);
   } else {
     console.error(err);

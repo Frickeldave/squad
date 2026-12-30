@@ -61,8 +61,9 @@ State lives as regular files in `.squad/` inside your working tree — the same 
 
 **Best for:** Most solo projects, especially when you want squad state committed alongside your code for portability.
 
+In `.squad/config.json`:
+
 ```json
-// .squad/config.json
 {
   "stateBackend": "local"
 }
@@ -91,8 +92,9 @@ State lives on a dedicated orphan branch (`squad-state` by default). This branch
 
 **Best for:** Solo or small-team projects where you want a clean working tree.
 
+In `.squad/config.json`:
+
 ```json
-// .squad/config.json
 {
   "stateBackend": "orphan"
 }
@@ -105,7 +107,7 @@ State lives on a dedicated orphan branch (`squad-state` by default). This branch
 Combines an orphan branch for durable file-per-state storage with git notes for best-effort commit annotations. This is the team-safe option.
 
 **How it works:**
-- Durable squad state (decisions, agent histories, casting, routing) lives on the orphan branch with per-file granularity — fully mergeable by Git
+- Durable squad state (decisions, agent histories, memory, identity) lives on the orphan branch with per-file granularity — fully mergeable by Git. Casting and routing are static configuration and stay on your normal branch
 - Git notes on commits provide lightweight "why this commit" annotations
 - Git hooks prevent accidentally staging squad state into a working-tree commit and flush pending state after each commit
 
@@ -120,8 +122,9 @@ Combines an orphan branch for durable file-per-state storage with git notes for 
 
 **Best for:** Teams with multiple developers working simultaneously on the same repo.
 
+In `.squad/config.json`:
+
 ```json
-// .squad/config.json
 {
   "stateBackend": "two-layer"
 }

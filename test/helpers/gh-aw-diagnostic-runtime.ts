@@ -1,7 +1,8 @@
 import { compileFunction, createContext } from 'node:vm';
 import { createRequire } from 'node:module';
-import { dirname, posix } from 'node:path';
+import { posix } from 'node:path';
 import { readFileSync, writeFileSync } from 'node:fs';
+import { fetchPinnedRuntimeFile, pinnedRuntimeDeadline } from './gh-aw-pinned-runtime.js';
 
 export const DIAGNOSTIC_RUNTIME_SHA = '16b430146d5d5646eccef5a1ceb72152333b18b9';
 const requireNode = createRequire(import.meta.url);
@@ -14,17 +15,14 @@ const entrypoints = [
 /** Fetch the real pinned handler closure, including its templates, without executing network clients. */
 export async function fetchDiagnosticRuntime(extraEntrypoints: string[] = []) {
   const sources = new Map<string, string>();
+  // Dependency batches run sequentially, so they share one retry budget.
+  const deadline = pinnedRuntimeDeadline();
   let pending = [...entrypoints, ...extraEntrypoints].map(name => `js/${name}`);
   while (pending.length) {
     const batch = [...new Set(pending)].filter(name => !sources.has(name));
     pending = [];
     await Promise.all(batch.map(async name => {
-      const response = await fetch(
-        `https://raw.githubusercontent.com/github/gh-aw-actions/${DIAGNOSTIC_RUNTIME_SHA}/setup/${name.replace(/^prompts\//, 'md/')}`,
-        { signal: AbortSignal.timeout(30_000) },
-      );
-      if (!response.ok) throw new Error(`Pinned runtime fetch failed: ${name} HTTP ${response.status}`);
-      sources.set(name, await response.text());
+      sources.set(name, await fetchPinnedRuntimeFile(DIAGNOSTIC_RUNTIME_SHA, name.replace(/^prompts\//, 'md/'), { deadline }));
     }));
     for (const name of batch.filter(name => name.endsWith('.cjs'))) {
       const source = sources.get(name)!;
@@ -152,7 +150,9 @@ export function diagnosticRuntime(
       if (sources.has(request)) return load(request);
       if (request === 'fs' || request === 'node:fs') return filesystem;
       if (request === 'os' || request === 'node:os') return { ...requireNode(request), tmpdir: () => scratch };
-      if (['path', 'node:path', 'crypto', 'node:crypto', 'util', 'node:util', 'vm', 'node:vm',
+      // The handlers run on a Linux runner; hand them POSIX paths on every host OS.
+      if (request === 'path' || request === 'node:path') return posix;
+      if (['crypto', 'node:crypto', 'util', 'node:util', 'vm', 'node:vm',
         'buffer', 'events', 'string_decoder'].includes(request)) return requireNode(request);
       if (['https', 'http', 'child_process'].includes(request)) return new Proxy({}, {
         get: (_target, method: string) => (command: string) => {
@@ -164,7 +164,7 @@ export function diagnosticRuntime(
       throw new Error(`Forbidden runtime dependency: ${request}`);
     };
     compileFunction(source, ['module', 'exports', 'require', '__dirname', '__filename'],
-      { parsingContext: sandbox })(module, module.exports, require, dirname(name), name);
+      { parsingContext: sandbox })(module, module.exports, require, posix.dirname(name), name);
     return module.exports;
   };
   return {
@@ -178,7 +178,7 @@ export function diagnosticRuntime(
         if (request.startsWith(`${scratch}/gh-aw/actions/`)) {
           return load(`js/${request.slice(`${scratch}/gh-aw/actions/`.length)}`);
         }
-        if (request === 'path' || request === 'node:path') return requireNode(request);
+        if (request === 'path' || request === 'node:path') return posix;
         throw new Error(`Forbidden compiled-script dependency: ${request}`);
       }),
     run: async (name: string) => {

@@ -321,7 +321,7 @@ Squad-generated GitHub Actions workflows should pin every `uses:` reference to a
 - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
 ```
 
-[#1462](https://github.com/github/squad/issues/1462) tracks completing SHA pinning for the `squad-insider-release.yml` template. All other Squad workflow templates use SHA pinning with weekly Dependabot updates.
+All Squad workflow templates, including `squad-insider-release.yml`, pin `actions/checkout` and `actions/setup-node` to full-length commit SHAs with a version comment. A test in `test/template-sync.test.ts` fails if a shipped template uses a tag-only ref for either action.
 
 When you extend Squad-generated workflows, maintain this pattern. If you add a new `uses:` step, resolve its current SHA immediately:
 

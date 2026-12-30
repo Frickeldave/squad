@@ -18,7 +18,8 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-const { mockResolveStateBackend, mockVerifyStateBackend } = vi.hoisted(() => ({
+const { mockResolveSquadState, mockResolveStateBackend, mockVerifyStateBackend } = vi.hoisted(() => ({
+  mockResolveSquadState: vi.fn(),
   mockResolveStateBackend: vi.fn(),
   mockVerifyStateBackend: vi.fn(),
 }));
@@ -52,6 +53,7 @@ vi.mock('@bradygaster/squad-sdk', async () => {
       }
       return pathModule.resolve(projectKey);
     },
+    resolveSquadState: mockResolveSquadState,
     resolveStateBackend: mockResolveStateBackend,
     verifyStateBackend: mockVerifyStateBackend,
   };
@@ -1012,7 +1014,7 @@ describe('CLI output and exit semantics', () => {
         stateBackend: 'two-layer',
       }),
     );
-    mockResolveStateBackend.mockReturnValue({ name: 'two-layer' });
+    mockResolveSquadState.mockReturnValue({ backend: { name: 'two-layer' }, stateRepoRoot: path.join(repoRoot, 'shared-team') });
     const logs: string[] = [];
     vi.spyOn(console, 'log').mockImplementation((line: unknown) => {
       logs.push(String(line));
@@ -1025,10 +1027,8 @@ describe('CLI output and exit semantics', () => {
     expect(report.status).toBe('pass');
     expect(check(report, 'registry-charters').status).toBe('pass');
     expect(check(report, 'state-backend').status).toBe('skip');
-    expect(mockResolveStateBackend).toHaveBeenCalledWith(
-      squadDir,
-      repoRoot,
-    );
+    // The backend runs in the team repo (#2320), and a health check fetches nothing.
+    expect(mockResolveSquadState).toHaveBeenCalledWith(repoRoot, undefined, { adoptPublishedState: false });
     expect(report.metadata.stateBackend).toBe('two-layer');
     expect(report.metadata.resolvedTeamDir).toBe(path.join(repoRoot, 'shared-team'));
   });

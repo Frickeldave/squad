@@ -798,10 +798,11 @@ function injectMcpFrontmatter(content: string, servers: McpServerSpec[]): string
  */
 
 /**
- * Workflow files that are part of the Squad framework and should always be installed.
- * Other workflows in templates/workflows/ are generic CI/CD scaffolding and are opt-in.
+ * Workflow files that are part of the Squad framework: `squad init` and `squad upgrade` install them.
+ * Other workflows in templates/workflows/ are generic CI/CD scaffolding and are opt-in: upgrade
+ * refreshes one that is present, and never creates one (#201, #2527).
  */
-const FRAMEWORK_WORKFLOWS = [
+export const FRAMEWORK_WORKFLOWS: readonly string[] = [
   'squad-heartbeat.yml',
   'squad-issue-assign.yml',
   'squad-triage.yml',

@@ -104,6 +104,22 @@ describe('squad upgrade --state-backend migration', () => {
     expect(fs.readdirSync(path.join(dir, '.git')).filter(name => name.startsWith('squad-migrate-'))).toEqual([]);
   });
 
+  it('detects existing squad-state entries when the project lives in a repository subdirectory', { timeout: 30_000 }, async () => {
+    dir = mkRepo('local');
+    const project = path.join(dir, 'packages', 'app');
+    fs.mkdirSync(path.join(project, '.squad', 'memory'), { recursive: true });
+    fs.writeFileSync(path.join(project, '.squad', 'config.json'), JSON.stringify({ stateBackend: 'local' }, null, 2));
+    fs.writeFileSync(path.join(project, '.squad', 'memory', 'index.json'), '[]\n');
+    const branch = new OrphanBranchBackend(dir);
+    branch.write('memory/index.json', '[{"id":"destination-record"}]\n');
+    const head = execFileSync('git', ['rev-parse', 'squad-state'], { cwd: dir, encoding: 'utf8' });
+
+    await expect(migrateStateBackend(project, 'orphan')).rejects.toThrow('Conflicting state at memory/index.json');
+    expect(branch.read('memory/index.json')).toBe('[{"id":"destination-record"}]\n');
+    expect(execFileSync('git', ['rev-parse', 'squad-state'], { cwd: dir, encoding: 'utf8' })).toBe(head);
+    expect(JSON.parse(fs.readFileSync(path.join(project, '.squad', 'config.json'), 'utf8')).stateBackend).toBe('local');
+  });
+
   it('retries an identical import after config publication fails without losing source or creating another commit', { timeout: 30_000 }, async () => {
     dir = mkRepo('worktree');
     const source = path.join(dir, '.squad', 'decisions.md');

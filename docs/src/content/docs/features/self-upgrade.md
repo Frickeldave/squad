@@ -130,6 +130,8 @@ Squad auto-detects your package manager based on lock files in the current direc
 
 This covers every Squad-owned file: `.github/agents/squad.agent.md`, `.github/skills/*/SKILL.md`, the Squad-managed workflow files in `.github/workflows/`, the flat `.squad/casting-*.json` template copies and everything under `.squad/templates/` (including its `skills/` and `workflows/` snapshots, which older releases never refreshed).
 
+`squad upgrade` installs the same workflows as `squad init`: `squad-heartbeat.yml`, `squad-issue-assign.yml`, `squad-triage.yml` and `sync-squad-labels.yml`. Squad also ships CI and release workflows built for its own branch model. Those are opt-in: upgrade refreshes one your project already has, but never adds it. To opt in, copy it from `.squad/templates/workflows/` to `.github/workflows/`. If an earlier upgrade added some that you don't want, delete them and they stay deleted.
+
 ```text
 ⚠  squad.agent.md has local customizations — backed up to squad.agent.md.local-backup
    To restore: copy squad.agent.md.local-backup → squad.agent.md

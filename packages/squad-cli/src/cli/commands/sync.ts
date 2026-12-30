@@ -8,13 +8,18 @@
  * - Fetches remote squad-state branch(es) and fast-forwards local refs
  * - Pushes local squad-state branch(es) to remote
  * - For two-layer, also syncs refs/notes/squad* namespaces
- * - Uses fast-forward-only semantics to avoid data loss on divergence
+ * - Uses fast-forward-only semantics, for notes too, to avoid data loss on divergence
  * - Recursion guard via SQUAD_SYNC_ACTIVE env var
+ * - A linked project on a git backend keeps its state in the team repo (#2320), so
+ *   sync runs there, not in the project repo
  */
 
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
+import { resolveSquadState } from '@bradygaster/squad-sdk';
+import { projectRepoRoot, resolveSquadPaths, stateSyncRemote } from '@bradygaster/squad-sdk/resolution';
 
 const SQUAD_SYNC_ENV = 'SQUAD_SYNC_ACTIVE';
 const STATE_BRANCH_PREFIX = 'squad-state';
@@ -27,17 +32,32 @@ export interface SyncOptions {
 }
 
 /**
- * Detect the configured state backend from .squad/config.json
+ * Detect the configured state backend from the squad dir's config.json
  */
-function detectBackend(cwd: string): string | null {
+function detectBackend(squadDir: string): string | null {
   try {
-    const configPath = path.join(cwd, '.squad', 'config.json');
-    const raw = fs.readFileSync(configPath, 'utf-8');
+    const configPath = path.join(squadDir, 'config.json');
+    const raw = fs.readFileSync(configPath, 'utf-8').replace(/^\uFEFF/, '');
     const config = JSON.parse(raw);
-    return config.stateBackend || null;
+    // The SDK runs the legacy name as two-layer, so its notes have to sync as well.
+    return config.stateBackend === 'git-notes' ? 'two-layer' : config.stateBackend || null;
   } catch {
     return null;
   }
+}
+
+/**
+ * The repository whose squad-state branch and notes to sync. For a linked project on a git
+ * backend, the state lives in the team repo (#2320); resolving it also validates the team repo,
+ * and its error explains what to fix. Unlinked projects sync their own repository, as before.
+ * Resolution doesn't adopt published state here: sync fetches it itself, from the remote that was
+ * asked for (`--remote`) rather than the one resolution would pick.
+ */
+function stateRepoRoot(cwd: string, projectRoot: string, linked: boolean): string {
+  if (!linked) return projectRoot;
+  const state = resolveSquadState(cwd, undefined, { adoptPublishedState: false });
+  if (!state) throw new Error(`Could not resolve the linked team's state from ${cwd}.`);
+  return state.stateRepoRoot;
 }
 
 /**
@@ -73,27 +93,6 @@ function discoverStateBranches(cwd: string): string[] {
 }
 
 /**
- * Discover remote squad-state branches.
- */
-function discoverRemoteStateBranches(cwd: string, remote: string): string[] {
-  try {
-    const output = execFileSync('git', ['for-each-ref', '--format=%(refname:short)', `refs/remotes/${remote}/${STATE_BRANCH_PREFIX}`], {
-      cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
-    }).trim();
-    const exact = output ? output.split('\n').filter(Boolean) : [];
-
-    const subOutput = execFileSync('git', ['for-each-ref', '--format=%(refname:short)', `refs/remotes/${remote}/${STATE_BRANCH_PREFIX}/`], {
-      cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
-    }).trim();
-    const subs = subOutput ? subOutput.split('\n').filter(Boolean) : [];
-
-    return [...exact, ...subs];
-  } catch {
-    return [];
-  }
-}
-
-/**
  * Resolve the default remote for the current branch (or fallback to 'origin').
  */
 function resolveRemote(cwd: string): string {
@@ -110,93 +109,115 @@ function resolveRemote(cwd: string): string {
   }
 }
 
-/**
- * Pull: fetch remote state branches and fast-forward local refs.
- */
-function syncPull(cwd: string, remote: string, backend: string | null, quiet: boolean): void {
-  // Fetch squad-state refs from remote
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+}
+
+/** The last line git printed about a failure. */
+function gitErrorDetail(err: unknown): string {
+  const stderr = (err as { stderr?: unknown } | null)?.stderr;
+  const text = typeof stderr === 'string' && stderr.trim() ? stderr : err instanceof Error ? err.message : String(err);
+  return text.trim().split(/\r?\n/).filter(Boolean).pop() ?? 'unknown error';
+}
+
+function refSha(cwd: string, ref: string): string | null {
   try {
-    execFileSync('git', ['fetch', remote, `+refs/heads/${STATE_BRANCH_PREFIX}:refs/remotes/${remote}/${STATE_BRANCH_PREFIX}`, `+refs/heads/${STATE_BRANCH_PREFIX}/*:refs/remotes/${remote}/${STATE_BRANCH_PREFIX}/*`], {
-      cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    return git(cwd, ['rev-parse', '--verify', '--quiet', ref]) || null;
   } catch {
-    // Remote may not have these refs yet — not an error
-    if (!quiet) console.log('  No remote squad-state refs found (first push will create them).');
-    return;
+    return null;
   }
+}
 
-  // Fast-forward local branches from remote-tracking refs
-  const remoteBranches = discoverRemoteStateBranches(cwd, remote);
-  for (const remoteBranch of remoteBranches) {
-    // remoteBranch is like "origin/squad-state" — extract local name
-    const localName = remoteBranch.replace(`${remote}/`, '');
-    const localRef = `refs/heads/${localName}`;
-    const remoteRef = `refs/remotes/${remoteBranch}`;
-
-    try {
-      // Check if local branch exists
-      execFileSync('git', ['rev-parse', '--verify', localRef], {
-        cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      // Local exists — try fast-forward
-      const localSha = execFileSync('git', ['rev-parse', localRef], {
-        cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
-      }).trim();
-      const remoteSha = execFileSync('git', ['rev-parse', remoteRef], {
-        cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
-      }).trim();
-
-      if (localSha === remoteSha) continue; // Already up-to-date
-
-      // Check if fast-forward is possible (local is ancestor of remote)
-      try {
-        execFileSync('git', ['merge-base', '--is-ancestor', localSha, remoteSha], {
-          cwd, stdio: ['pipe', 'pipe', 'pipe'],
-        });
-        // Fast-forward: update local ref
-        execFileSync('git', ['update-ref', localRef, remoteSha], {
-          cwd, stdio: ['pipe', 'pipe', 'pipe'],
-        });
-        if (!quiet) console.log(`  ✓ ${localName}: fast-forwarded`);
-      } catch {
-        // Diverged — cannot fast-forward
-        if (!quiet) console.log(`  ⚠ ${localName}: diverged from remote (manual merge needed)`);
-      }
-    } catch {
-      // Local branch doesn't exist — create it tracking the remote
-      const remoteSha = execFileSync('git', ['rev-parse', remoteRef], {
-        cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
-      }).trim();
-      execFileSync('git', ['update-ref', localRef, remoteSha], {
-        cwd, stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      if (!quiet) console.log(`  ✓ ${localName}: created from remote`);
-    }
-  }
-
-  // For two-layer: also fetch notes
-  if (backend === 'two-layer') {
-    try {
-      execFileSync('git', ['fetch', remote, '+refs/notes/squad*:refs/notes/squad*'], {
-        cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      if (!quiet) console.log('  ✓ notes synced');
-    } catch {
-      // Notes may not exist yet
-    }
+function isAncestor(cwd: string, ancestor: string, descendant: string): boolean {
+  try {
+    git(cwd, ['merge-base', '--is-ancestor', ancestor, descendant]);
+    return true;
+  } catch {
+    return false;
   }
 }
 
 /**
- * Push: push local state branches to remote.
+ * Bring `incoming` into a local ref without ever dropping local history: create it, fast-forward
+ * it, or leave it alone and say so. Each update names the value it expects to replace, so a write
+ * made meanwhile is kept too.
  */
-function syncPush(cwd: string, remote: string, backend: string | null, quiet: boolean): void {
-  const branches = discoverStateBranches(cwd);
-  if (branches.length === 0) {
-    if (!quiet) console.log('  No local squad-state branches to push.');
+function advanceLocalRef(cwd: string, label: string, localRef: string, incoming: string, quiet: boolean): void {
+  const local = refSha(cwd, localRef);
+  if (local === incoming) return;
+  if (local !== null && !isAncestor(cwd, local, incoming)) {
+    if (quiet || isAncestor(cwd, incoming, local)) return; // ahead: the next push publishes it
+    console.log(git(cwd, ['rev-parse', '--is-shallow-repository']) === 'true'
+      ? `  ⚠ ${label}: can't compare with the remote in a shallow clone; run 'git fetch --unshallow' there first. Kept the local one.`
+      : `  ⚠ ${label}: diverged from remote (manual merge needed). Kept the local one.`);
+    return;
+  }
+  try {
+    git(cwd, ['update-ref', localRef, incoming, local ?? '']);
+    if (!quiet) console.log(`  ✓ ${label}: ${local === null ? 'created from remote' : 'fast-forwarded'}`);
+  } catch (err) {
+    if (!quiet) console.log(`  ⚠ ${label}: not updated (${gitErrorDetail(err)})`);
+  }
+}
+
+/**
+ * Pull: fetch the state branches and (two-layer) notes the remote publishes, and fast-forward the
+ * local refs. The remote is asked what it has first, so a missing branch doesn't stop the notes,
+ * and an unreachable remote isn't mistaken for an empty one. A linked team's sync fails on an
+ * unreachable remote, since resolution errors tell the user to run it.
+ */
+function syncPull(cwd: string, remote: string, backend: string | null, quiet: boolean, linked: boolean): void {
+  const holding = `refs/squad-fetch/sync-${process.pid}-${randomUUID()}/`;
+  let branches: string[];
+  let notes: string[];
+  try {
+    const patterns = [`refs/heads/${STATE_BRANCH_PREFIX}`, `refs/heads/${STATE_BRANCH_PREFIX}/*`];
+    if (backend === 'two-layer') patterns.push('refs/notes/squad*');
+    const published = git(cwd, ['ls-remote', remote, ...patterns])
+      .split(/\r?\n/).map((line) => line.split('\t')[1]?.trim()).filter((ref): ref is string => Boolean(ref));
+    branches = published.filter((ref) => ref.startsWith('refs/heads/')).map((ref) => ref.slice('refs/heads/'.length));
+    notes = published.filter((ref) => ref.startsWith('refs/notes/')).map((ref) => ref.slice('refs/notes/'.length));
+    if (branches.length > 0) {
+      git(cwd, ['fetch', '--quiet', remote, ...branches.map((b) => `+refs/heads/${b}:refs/remotes/${remote}/${b}`)]);
+    }
+  } catch (err) {
+    const message = `could not fetch Squad state from '${remote}': ${gitErrorDetail(err)}`;
+    if (linked) throw new Error(`squad sync: ${message}`);
+    if (!quiet) console.log(`  ⚠ ${message}`);
     return;
   }
 
+  if (branches.length === 0 && !quiet) console.log('  No remote squad-state refs found (first push will create them).');
+  for (const branch of branches) {
+    const incoming = refSha(cwd, `refs/remotes/${remote}/${branch}`);
+    if (incoming) advanceLocalRef(cwd, branch, `refs/heads/${branch}`, incoming, quiet);
+  }
+
+  if (notes.length === 0) return;
+  // Git doesn't require a fast-forward under refs/notes/, so fetching there directly would replace
+  // local notes that were never pushed. Fetch them aside and compare first.
+  try {
+    git(cwd, ['fetch', '--quiet', '--no-tags', remote, ...notes.map((n) => `+refs/notes/${n}:${holding}${n}`)]);
+    for (const note of notes) {
+      const incoming = refSha(cwd, `${holding}${note}`);
+      if (incoming) advanceLocalRef(cwd, `notes ${note}`, `refs/notes/${note}`, incoming, quiet);
+    }
+  } catch (err) {
+    const message = `could not fetch Squad notes from '${remote}': ${gitErrorDetail(err)}`;
+    if (linked) throw new Error(`squad sync: ${message}`);
+    if (!quiet) console.log(`  ⚠ ${message}`);
+  } finally {
+    for (const note of notes) {
+      try {
+        git(cwd, ['update-ref', '-d', `${holding}${note}`]);
+      } catch {
+        // Best-effort cleanup; nothing reads the holding refs again.
+      }
+    }
+  }
+}
+
+function pushStateBranches(cwd: string, remote: string, branches: string[], quiet: boolean): void {
   // Build refspecs for all state branches
   const refspecs = branches.map(b => `refs/heads/${b}:refs/heads/${b}`);
 
@@ -213,6 +234,19 @@ function syncPush(cwd: string, remote: string, backend: string | null, quiet: bo
       if (!quiet) console.log(`  ⚠ push failed: ${msg}`);
     }
   }
+}
+
+/**
+ * Push: push local state branches, and for two-layer the notes, to remote.
+ */
+function syncPush(cwd: string, remote: string, backend: string | null, quiet: boolean): void {
+  const branches = discoverStateBranches(cwd);
+  // No early return: a two-layer clone can hold notes without a state branch.
+  if (branches.length === 0) {
+    if (!quiet) console.log('  No local squad-state branches to push.');
+  } else {
+    pushStateBranches(cwd, remote, branches, quiet);
+  }
 
   // For two-layer: also push notes
   if (backend === 'two-layer') {
@@ -221,8 +255,14 @@ function syncPush(cwd: string, remote: string, backend: string | null, quiet: bo
         cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
       });
       if (!quiet) console.log('  ✓ notes pushed');
-    } catch {
-      // Notes may not exist yet — not an error
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? String((err as { stderr?: unknown }).stderr || err.message) : String(err);
+      // A clone with no Squad notes pushes nothing and succeeds, so any failure here is real.
+      if (msg.includes('non-fast-forward') || msg.includes('fetch first')) {
+        if (!quiet) console.log(`  ⚠ notes push rejected (non-fast-forward): the remote's Squad notes have history this clone doesn't have, so they were not pushed.`);
+      } else if (!quiet) {
+        console.log(`  ⚠ notes push failed: ${msg.trim()}`);
+      }
     }
   }
 }
@@ -239,9 +279,13 @@ export async function runSync(options: SyncOptions): Promise<void> {
 
   try {
     const cwd = options.cwd || process.cwd();
-    const repoRoot = getRepoRoot(cwd);
-    const remote = options.remote || resolveRemote(repoRoot);
-    const backend = detectBackend(repoRoot);
+    // The squad this cwd uses, as every other command resolves it: it can sit in a monorepo
+    // subfolder or come from the main worktree, so the git root's .squad isn't necessarily it.
+    const paths = resolveSquadPaths(cwd);
+    const linked = paths?.mode === 'remote';
+    // A linked project need not be a git repository itself: its state is in the team repo.
+    const projectRoot = linked ? projectRepoRoot(cwd, paths) : getRepoRoot(cwd);
+    const backend = detectBackend(paths?.projectDir ?? path.join(projectRoot, '.squad'));
     const quiet = options.quiet ?? false;
 
     // Skip sync for backends that don't need it
@@ -250,10 +294,18 @@ export async function runSync(options: SyncOptions): Promise<void> {
       return;
     }
 
-    if (!quiet) console.log(`squad sync: ${options.direction} (remote: ${remote}, backend: ${backend || 'orphan'})`);
+    const repoRoot = stateRepoRoot(cwd, projectRoot, linked);
+    // For a linked team, the same remote that adoption reads published state from.
+    const remote = options.remote || (linked ? stateSyncRemote(repoRoot) : resolveRemote(repoRoot));
+    if (!remote) {
+      if (!quiet) console.log(`squad sync: the team repo ${repoRoot} has no remote; nothing to sync.`);
+      return;
+    }
+    const where = repoRoot === projectRoot ? '' : `, team repo: ${repoRoot}`;
+    if (!quiet) console.log(`squad sync: ${options.direction} (remote: ${remote}, backend: ${backend || 'orphan'}${where})`);
 
     if (options.direction === 'pull' || options.direction === 'both') {
-      syncPull(repoRoot, remote, backend, quiet);
+      syncPull(repoRoot, remote, backend, quiet, linked);
     }
     if (options.direction === 'push' || options.direction === 'both') {
       syncPush(repoRoot, remote, backend, quiet);

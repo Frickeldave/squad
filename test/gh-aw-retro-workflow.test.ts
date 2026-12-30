@@ -4,7 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   collectRecentPages,
   collectLiveInput,
@@ -30,6 +30,7 @@ import {
   SELF_PULL_FETCH_LIMIT,
 } from '../workflows/shared/squad-retro-evidence.mjs';
 import { extractSafeOutputsConfigJson } from './helpers/gh-aw-lock.js';
+import { fetchPinnedRuntimeFile } from './helpers/gh-aw-pinned-runtime.js';
 import * as guard from '../workflows/shared/squad-retro-provenance.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -3421,11 +3422,8 @@ async function pinnedRuntime(sha: string) {
       'temporary_id.cjs', 'safe_output_handler_manager.cjs', 'safe_outputs_status.cjs',
       'sanitize_content_core.cjs', 'markdown_code_region_balancer.cjs', 'dispatch_workflow.cjs', 'aw_context.cjs',
       'safe_output_type_validator.cjs',
-    ].map(async name => {
-      const response = await fetch(`https://raw.githubusercontent.com/github/gh-aw-actions/${sha}/setup/js/${name}`, { signal: AbortSignal.timeout(30000) });
-      if (!response.ok) throw new Error(`Pinned runtime fetch failed: ${name} HTTP ${response.status}`);
-      return [name, await response.text()] as const;
-    })).then(entries => Object.fromEntries(entries)));
+    ].map(async name => [name, await fetchPinnedRuntimeFile(sha, `js/${name}`)] as const))
+      .then(entries => Object.fromEntries(entries)));
   }
   const source = await runtimeSources.get(sha)!;
   const sent: any[] = [];
@@ -3484,6 +3482,11 @@ async function runtimeNormalizedItems(items: any[], sha = RUNTIMES[1].sha) {
 }
 
 describe('pinned gh-aw v0.87.10 normalization boundary', () => {
+  beforeAll(async () => {
+    // Let the pinned download report its retry outcome before per-test timeouts start.
+    await pinnedRuntime(RUNTIMES[1].sha);
+  }, 120_000);
+
   const key = 'fail:0123456789abcdef';
   const otherKey = 'review:fedcba9876543210';
   const target = '#aw_f0123450';

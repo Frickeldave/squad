@@ -202,6 +202,10 @@ jobs:
         run: npm run lint:eslint
       - name: Run tests
         run: npm test
+      # Vitest selects only *.test.ts; release verification also runs test/*.test.cjs.
+      # Run that inventory here so workflow and Node regressions fail on the PR.
+      - name: Run Node CJS regression suites
+        run: npm run test:cjs
 
   # Skip labels: skip-changelog, skip-exports-check, skip-samples-ci,
   # skip-workspace-check, skip-version-check, skip-export-smoke, large-deletion-approved

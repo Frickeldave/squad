@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fatal } from '../core/errors.js';
 import {
   ClaudeTranscriptSource,
   StreamJsonSource,
@@ -154,8 +155,8 @@ function readLock(lock: string): string | undefined {
 export async function claimDashboardStart(root: string, timeoutMs = 15_000): Promise<() => void> {
   const lock = dashboardStatePath(root).replace(/\.json$/, '.lock');
   fs.mkdirSync(path.dirname(lock), { recursive: true });
-  const deadline = Date.now() + timeoutMs;
-  let emptySince: number | undefined;
+  const deadline = performance.now() + timeoutMs;
+  let withoutPid: { content: string; since: number } | undefined;
   for (;;) {
     try {
       fs.writeFileSync(lock, `${process.pid}\n`, { flag: 'wx' });
@@ -170,28 +171,37 @@ export async function claimDashboardStart(root: string, timeoutMs = 15_000): Pro
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
     }
     const content = readLock(lock);
+    const now = performance.now();
+    let reason: string;
     if (content === undefined) {
-      emptySince = undefined;
-      continue; // released between our attempt and the read
-    }
-    const holder = Number.parseInt(content, 10);
-    let abandoned: boolean;
-    if (Number.isInteger(holder)) {
-      emptySince = undefined;
-      abandoned = !alive(holder);
+      withoutPid = undefined;
+      reason = 'Could not read the lock. Check that the lock path is a readable file';
     } else {
-      // Creating the lock and writing the pid are two steps: a lock without a pid is a start that is
-      // just claiming it, not a dead one, unless we keep seeing it that way.
-      emptySince ??= performance.now();
-      abandoned = performance.now() - emptySince > 2000;
+      const holder = Number.parseInt(content, 10);
+      let abandoned: boolean;
+      if (Number.isInteger(holder)) {
+        withoutPid = undefined;
+        abandoned = !alive(holder);
+        reason = `PID ${holder} still holds the lock. Wait for that process to finish starting`;
+      } else {
+        // Creating the lock and writing the PID are separate: only reclaim unchanged content
+        // without a PID after observing it for the full grace period.
+        if (withoutPid?.content !== content) withoutPid = { content, since: now };
+        abandoned = now - withoutPid.since > 2000;
+        reason = 'The lock has no PID yet. Wait for the other start to finish';
+      }
+      if (abandoned) {
+        // A starter could have updated the lock since we read it.
+        if (now < deadline && readLock(lock) === content) fs.rmSync(lock, { force: true });
+        withoutPid = undefined;
+        reason = 'The lock could not be safely reclaimed. Check for another dashboard start';
+      }
     }
-    if (abandoned || Date.now() > deadline) {
-      // A dead holder (or one stuck past the deadline) left the lock behind: take it over, unless
-      // it changed since we read it.
-      if (readLock(lock) === content) fs.rmSync(lock, { force: true });
-      continue;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      fatal(`Timed out waiting for the dashboard start lock at ${lock}. ${reason}, then retry \`squad dashboard\`.`);
     }
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, Math.min(50, remaining)));
   }
 }
 

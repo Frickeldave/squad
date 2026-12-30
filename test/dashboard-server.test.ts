@@ -243,6 +243,59 @@ describe('dashboard start lock', () => {
     took();
   });
 
+  describe('when startup is blocked', () => {
+    let lock: string;
+    beforeEach(() => {
+      vi.useFakeTimers();
+      lock = dashboardStatePath('/w').replace(/\.json$/, '.lock');
+      fs.mkdirSync(path.dirname(lock), { recursive: true });
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    it('backs off and times out when a directory makes the lock unreadable', async () => {
+      fs.mkdirSync(lock);
+      const write = fs.writeFileSync;
+      let attempts = 0;
+      vi.spyOn(fs, 'writeFileSync').mockImplementation((...args) => {
+        // Make a synchronous retry loop fail the test instead of pinning the worker.
+        if (args[0] === lock && ++attempts > 10) throw new Error('Dashboard start is spinning');
+        return write(...args);
+      });
+      let failed = false;
+      const result = claimDashboardStart('/w', 125).catch((err: unknown) => {
+        failed = true;
+        return err;
+      });
+
+      expect(attempts).toBe(1);
+      await vi.advanceTimersByTimeAsync(124);
+      expect(failed).toBe(false);
+      expect(attempts).toBeGreaterThan(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await result).toMatchObject({
+        message: expect.stringContaining(`at ${lock}. Could not read the lock. Check that the lock path is a readable file`),
+      });
+      expect(fs.statSync(lock).isDirectory()).toBe(true);
+    });
+
+    it('times out without replacing a lock held by a live PID', async () => {
+      const content = `${process.pid}\n`;
+      fs.writeFileSync(lock, content);
+      const remove = vi.spyOn(fs, 'rmSync');
+      const result = claimDashboardStart('/w', 125).catch((err: unknown) => err);
+
+      await vi.advanceTimersByTimeAsync(150);
+      expect(await result).toMatchObject({
+        message: expect.stringContaining(`at ${lock}. PID ${process.pid} still holds the lock. Wait for that process to finish starting`),
+      });
+      expect(remove).not.toHaveBeenCalled();
+      expect(fs.readFileSync(lock, 'utf8')).toBe(content);
+    });
+  });
+
   describe('a lock without a pid yet', () => {
     let lock: string;
     let claimed: boolean;
@@ -280,6 +333,15 @@ describe('dashboard start lock', () => {
       await vi.advanceTimersByTimeAsync(2200);
       expect(claimed).toBe(true);
       (await next)();
+    });
+
+    it('is not taken over when its contents change before the grace period ends', async () => {
+      const result = claimDashboardStart('/w', 3000).catch((err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(1950);
+      fs.writeFileSync(lock, ' ');
+      await vi.advanceTimersByTimeAsync(1050);
+      expect(await result).toMatchObject({ message: expect.stringContaining('The lock has no PID yet') });
+      expect(fs.readFileSync(lock, 'utf8')).toBe(' ');
     });
 
     it('is not removed when the pid arrives after the last read', async () => {

@@ -79,7 +79,7 @@ squad dashboard stop
 ```
 
 - **What it reads.** The Claude Code session transcripts for the current directory (`~/.claude/projects/<directory>/`, or under `CLAUDE_CONFIG_DIR`), including each member's own transcript. It follows the newest session and moves to a new session when one starts; `--session <id>` pins one. `--stream <file>` reads `claude -p --output-format stream-json` logs instead.
-- **One per directory.** Starting it again shows the running one. `/squad:dashboard` inside Claude Code and `squad dashboard` in a terminal find the same instance; its state lives in `~/.squad/dashboards/` (or under `SQUAD_HOME`).
+- **One per directory.** Starting it again shows the running one. `/squad:dashboard` inside Claude Code and `squad dashboard` in a terminal find the same instance; its state lives in `~/.squad/dashboards/` (or under `SQUAD_HOME`). If a foreground start times out waiting for the startup lock, follow the error's guidance before retrying.
 - **Local only.** It listens on `127.0.0.1` (the first free port from 4280; `--port` picks one), answers only requests addressed to `127.0.0.1` or `localhost`, and sends a Content Security Policy that allows no inline script and no other origin. Transcript text is always shown as text, never as markup.
 - **Nothing extra to install.** The dashboard is part of the Squad CLI and needs only Node.js.
 

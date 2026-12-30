@@ -138,6 +138,14 @@ function alive(pid: number): boolean {
   }
 }
 
+function readLock(lock: string): string | undefined {
+  try {
+    return fs.readFileSync(lock, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Claims the right to start `root`'s dashboard: a lock file beside the state file, created with
  * `wx` so only one process gets it. A second start waits for the holder to finish (it then finds
@@ -147,6 +155,7 @@ export async function claimDashboardStart(root: string, timeoutMs = 15_000): Pro
   const lock = dashboardStatePath(root).replace(/\.json$/, '.lock');
   fs.mkdirSync(path.dirname(lock), { recursive: true });
   const deadline = Date.now() + timeoutMs;
+  let emptySince: number | undefined;
   for (;;) {
     try {
       fs.writeFileSync(lock, `${process.pid}\n`, { flag: 'wx' });
@@ -160,15 +169,26 @@ export async function claimDashboardStart(root: string, timeoutMs = 15_000): Pro
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
     }
-    let holder = NaN;
-    try {
-      holder = Number.parseInt(fs.readFileSync(lock, 'utf8'), 10);
-    } catch {
+    const content = readLock(lock);
+    if (content === undefined) {
+      emptySince = undefined;
       continue; // released between our attempt and the read
     }
-    if (!Number.isInteger(holder) || !alive(holder) || Date.now() > deadline) {
-      // A dead holder (or one stuck past the deadline) left the lock behind: take it over.
-      fs.rmSync(lock, { force: true });
+    const holder = Number.parseInt(content, 10);
+    let abandoned: boolean;
+    if (Number.isInteger(holder)) {
+      emptySince = undefined;
+      abandoned = !alive(holder);
+    } else {
+      // Creating the lock and writing the pid are two steps: a lock without a pid is a start that is
+      // just claiming it, not a dead one, unless we keep seeing it that way.
+      emptySince ??= performance.now();
+      abandoned = performance.now() - emptySince > 2000;
+    }
+    if (abandoned || Date.now() > deadline) {
+      // A dead holder (or one stuck past the deadline) left the lock behind: take it over, unless
+      // it changed since we read it.
+      if (readLock(lock) === content) fs.rmSync(lock, { force: true });
       continue;
     }
     await new Promise((r) => setTimeout(r, 50));

@@ -24,6 +24,7 @@ import { FSStorageProvider } from '@bradygaster/squad-sdk';
 import { success, warn, info, dim, BOLD, RESET, YELLOW, GREEN, RED } from '../core/output.js';
 import { fatal } from '../core/errors.js';
 import { effectiveSquadDir } from '../core/effective-squad-dir.js';
+import { holdShutdownUntil } from '../core/shutdown-guard.js';
 
 import type {
   SquadSDKConfig,
@@ -58,6 +59,8 @@ const PROTECTED_DIRS = new Set([
 interface LoadedConfig {
   config: SquadSDKConfig;
   source: string;
+  /** Source text read just before import; a watch baseline that can only be older than what was loaded. */
+  content?: string;
 }
 
 /**
@@ -76,7 +79,13 @@ async function loadSquadConfig(cwd: string, cacheBust = false): Promise<LoadedCo
   ];
 
   for (const candidate of candidates) {
-    if (storage.existsSync(candidate)) {
+    if (await storage.exists(candidate)) {
+      let content: string | undefined;
+      try {
+        content = await fs.promises.readFile(candidate, 'utf-8');
+      } catch {
+        // Leave the baseline unknown; the watcher then treats the next read as a change.
+      }
       try {
         const baseUrl = pathToFileURL(candidate).href;
         const url = cacheBust ? `${baseUrl}?update=${Date.now()}-${Math.random()}` : baseUrl;
@@ -85,7 +94,7 @@ async function loadSquadConfig(cwd: string, cacheBust = false): Promise<LoadedCo
         if (!config) {
           fatal(`${candidate} must export default, "config", or "squadConfig"`);
         }
-        return { config, source: candidate };
+        return { config, source: candidate, content };
       } catch (err) {
         fatal(`Failed to load ${candidate}: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -433,6 +442,13 @@ interface BuildResult {
   drifted: string[];
 }
 
+/** When state is externalized, .squad/ paths are written to the external dir. */
+function resolveOutputPath(cwd: string, relPath: string, stateDir?: string): string {
+  return (stateDir && relPath.startsWith('.squad/'))
+    ? path.join(stateDir, relPath.slice('.squad/'.length))
+    : path.join(cwd, relPath);
+}
+
 function writeFiles(cwd: string, files: GeneratedFile[], stateDir?: string): BuildResult {
   const storage = new FSStorageProvider();
   let written = 0;
@@ -445,16 +461,54 @@ function writeFiles(cwd: string, files: GeneratedFile[], stateDir?: string): Bui
       continue;
     }
 
-    // When state is externalized, .squad/ paths are written to the external dir
-    const baseDir = (stateDir && file.relPath.startsWith('.squad/'))
-      ? path.join(stateDir, file.relPath.slice('.squad/'.length))
-      : path.join(cwd, file.relPath);
+    storage.writeSync(resolveOutputPath(cwd, file.relPath, stateDir), file.content);
+    written++;
+  }
 
-    const absPath = (stateDir && file.relPath.startsWith('.squad/'))
-      ? baseDir
-      : path.join(cwd, file.relPath);
+  return { files, written, skipped, drifted };
+}
 
-    storage.writeSync(absPath, file.content);
+/** Windows can transiently refuse to replace a file that another process (AV, editor) has open. */
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+/**
+ * Write `content` to a sibling temp file, then rename it over `absPath`, so an
+ * interrupted rebuild leaves each file fully old or fully new, never truncated.
+ */
+async function writeFileAtomic(storage: FSStorageProvider, absPath: string, content: string): Promise<void> {
+  const tmpPath = `${absPath}.${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.tmp`;
+  await storage.write(tmpPath, content);
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fs.promises.rename(tmpPath, absPath);
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (attempt >= 4 || !code || !RENAME_RETRY_CODES.has(code)) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+      }
+    }
+  } catch (err) {
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
+/** Non-blocking variant of {@link writeFiles} used by `--watch` rebuilds. */
+async function writeFilesAsync(cwd: string, files: GeneratedFile[], stateDir?: string): Promise<BuildResult> {
+  const storage = new FSStorageProvider();
+  let written = 0;
+  let skipped = 0;
+  const drifted: string[] = [];
+
+  for (const file of files) {
+    if (isProtected(file.relPath)) {
+      skipped++;
+      continue;
+    }
+
+    await writeFileAtomic(storage, resolveOutputPath(cwd, file.relPath, stateDir), file.content);
     written++;
   }
 
@@ -527,7 +581,7 @@ export async function runBuild(cwd: string, options: BuildOptions = {}): Promise
   }
 
   // Load config
-  const { config, source } = await loadSquadConfig(cwd);
+  const { config, source, content: loadedContent } = await loadSquadConfig(cwd);
   dim(`  Config: ${path.relative(cwd, source) || source}`);
 
   // Build file plan
@@ -579,13 +633,14 @@ export async function runBuild(cwd: string, options: BuildOptions = {}): Promise
   if (options.watch) {
     const relSource = path.relative(cwd, source) || path.basename(source);
     info(`${YELLOW}👀${RESET} Watching ${BOLD}${relSource}${RESET} for changes... (Ctrl+C to stop)`);
-    await watchSquadConfig(cwd, source, stateDir, options);
+    await watchSquadConfig(cwd, source, loadedContent, stateDir, options);
   }
 }
 
 async function watchSquadConfig(
   cwd: string,
   initialSource: string,
+  initialContent: string | undefined,
   stateDir: string | undefined,
   options: BuildOptions,
 ): Promise<void> {
@@ -594,16 +649,15 @@ async function watchSquadConfig(
   const watchDir = path.dirname(initialSource);
   const targetBasename = path.basename(initialSource);
   const debounceMs = options.debounceMs ?? 75;
-  let lastContent = '';
-  try {
-    lastContent = fs.readFileSync(initialSource, 'utf-8');
-  } catch {
-    // Ignore initial read failure
-  }
+  // Baseline is the text read before the initial build imported the config, so a save
+  // that landed after that read is seen as a change by the startup reconcile below.
+  let lastContent = initialContent ?? '';
 
+  // No awaits between here and listener registration: an abort or save can't slip in unseen.
   await new Promise<void>((resolve) => {
     let debounceTimer: ReturnType<typeof setTimeout> | undefined;
-    let rebuilding = false;
+    let inFlight: Promise<void> | undefined;
+    let writing: Promise<unknown> | undefined;
     let pendingRebuild = false;
     let closed = false;
 
@@ -615,35 +669,40 @@ async function watchSquadConfig(
       process.off('SIGINT', onSignal);
       process.off('SIGTERM', onSignal);
       options.signal?.removeEventListener('abort', onAbort);
-      resolve();
+      // Config loading runs user code that may never settle, so only an in-progress write
+      // phase (bounded fs work) delays resolution; an abandoned load is dropped by `closed`.
+      void (writing ?? Promise.resolve()).then(() => resolve(), () => resolve());
     };
 
     const onSignal = () => cleanup();
     const onAbort = () => cleanup();
 
-    const triggerRebuild = async () => {
-      if (closed) return;
-      if (rebuilding) {
-        pendingRebuild = true;
-        return;
-      }
-      rebuilding = true;
+    // All I/O here is async so rebuilds never block the event loop (#2537).
+    const rebuildOnce = async () => {
       try {
         let currentContent = '';
         try {
-          currentContent = fs.readFileSync(initialSource, 'utf-8');
+          currentContent = await fs.promises.readFile(initialSource, 'utf-8');
         } catch {
           // File may be mid-rename during atomic save; wait for next event
           return;
         }
-        if (currentContent === lastContent) {
+        if (closed || currentContent === lastContent) {
           return;
         }
         lastContent = currentContent;
 
         const { config: updatedConfig, source: updatedSource } = await loadSquadConfig(cwd, true);
+        if (closed) return;
         const updatedFiles = buildFilePlan(updatedConfig);
-        const rebuildResult = writeFiles(cwd, updatedFiles, stateDir);
+        const writePhase = holdShutdownUntil(writeFilesAsync(cwd, updatedFiles, stateDir));
+        writing = writePhase;
+        let rebuildResult: BuildResult;
+        try {
+          rebuildResult = await writePhase;
+        } finally {
+          writing = undefined;
+        }
         success(`squad build complete — generated ${rebuildResult.written} file(s)`);
         options.onRebuild?.({
           written: rebuildResult.written,
@@ -652,27 +711,36 @@ async function watchSquadConfig(
         });
       } catch (err) {
         warn(`Rebuild failed: ${err instanceof Error ? err.message : String(err)}`);
-      } finally {
-        rebuilding = false;
+      }
+    };
+
+    const triggerRebuild = () => {
+      if (closed) return;
+      if (inFlight) {
+        pendingRebuild = true;
+        return;
+      }
+      inFlight = rebuildOnce().finally(() => {
+        inFlight = undefined;
         if (pendingRebuild && !closed) {
           pendingRebuild = false;
-          void triggerRebuild();
+          triggerRebuild();
         }
-      }
+      });
     };
 
     const watcher = fs.watch(watchDir, (_eventType, filename) => {
       if (closed) return;
       if (filename && filename !== targetBasename) return;
       if (debounceTimer) clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => {
-        void triggerRebuild();
-      }, debounceMs);
+      debounceTimer = setTimeout(triggerRebuild, debounceMs);
     });
 
     process.on('SIGINT', onSignal);
     process.on('SIGTERM', onSignal);
     options.signal?.addEventListener('abort', onAbort, { once: true });
+    // Reconcile: rebuild if the config changed between the initial load and watcher registration.
+    triggerRebuild();
     options.onWatchReady?.(initialSource);
   });
 }

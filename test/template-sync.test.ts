@@ -148,6 +148,43 @@ describe('dynamic template enumeration (all synced files)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// 1b. Shipped workflow templates pin core actions to full commit SHAs (#1462)
+// ---------------------------------------------------------------------------
+
+describe('shipped workflow templates pin checkout/setup-node to commit SHAs (#1462)', () => {
+  const PINNED_ACTION_REF = /actions\/(?:checkout|setup-node)@/;
+  const PINNED_USES_LINE =
+    /^\s*(?:-\s*)?uses:\s*["']?actions\/(?:checkout|setup-node)@([^\s"'#]+)["']?\s*(#.*)?$/;
+  const workflowDirs = [SOURCE_DIR, ...MIRROR_TARGETS].map((dir) => `${dir}/workflows`);
+  const workflowFiles = workflowDirs.flatMap((dir) =>
+    readdirSync(resolve(ROOT, dir))
+      .filter((name) => /\.ya?ml$/.test(name))
+      .map((name) => `${dir}/${name}`),
+  );
+
+  it('covers the insider-release template in every template copy', () => {
+    for (const dir of workflowDirs) {
+      const insiderRelease = `${dir}/squad-insider-release.yml`;
+      expect(workflowFiles).toContain(insiderRelease);
+      const refs = readFile(insiderRelease).split('\n').filter((line) => PINNED_ACTION_REF.test(line));
+      expect(refs, `${insiderRelease} should reference checkout and setup-node`).toHaveLength(2);
+    }
+  });
+
+  it.each(workflowFiles)('%s uses SHA-pinned refs with a version comment', (relPath) => {
+    const lines = readFile(relPath).replace(/\r\n/g, '\n').split('\n');
+    const refLines = lines.filter((line) => line.match(PINNED_ACTION_REF));
+    for (const line of refLines) {
+      const match = line.match(PINNED_USES_LINE);
+      expect(match, `${relPath}: unrecognized action reference: ${line.trim()}`).not.toBeNull();
+      expect(match![1], `${relPath}: tag-only ref: ${line.trim()}`).toMatch(/^[0-9a-f]{40}$/);
+      expect(match![2]?.replace(/^#\s*/, ''), `${relPath}: missing version comment: ${line.trim()}`)
+        .toMatch(/^v\d/);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 2. Script validation — sync-templates.mjs must be explicit and parse cleanly
 // ---------------------------------------------------------------------------
 

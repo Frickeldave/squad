@@ -111,11 +111,16 @@ describe('CLI: upgrade command', () => {
     const workflowsDir = join(TEST_ROOT, '.github', 'workflows');
     
     if (existsSync(workflowsDir)) {
+      // An older copy of a workflow that init installs
+      const heartbeat = join(workflowsDir, 'squad-heartbeat.yml');
+      await writeFile(heartbeat, (await readFile(heartbeat, 'utf-8')) + '\n# stale\n');
+
       // Run upgrade
       const result = await runUpgrade(TEST_ROOT);
       
-      // Should report workflows were upgraded
-      expect(result.filesUpdated.some(f => f.includes('workflows'))).toBe(true);
+      // Should report the workflow, and only that one, as upgraded
+      expect(result.filesUpdated.filter(f => f.startsWith('.github/workflows/'))).toEqual(['.github/workflows/squad-heartbeat.yml']);
+      expect(await readFile(heartbeat, 'utf-8')).not.toContain('# stale');
     }
   });
 

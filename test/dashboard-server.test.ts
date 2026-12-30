@@ -2,7 +2,7 @@
  * Dashboard server and `squad dashboard` (#2460): local-only binding, Host check, CSP, SSE replay
  * and session switching, page escaping, argument parsing and the roster.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -241,6 +241,130 @@ describe('dashboard start lock', () => {
     const took = await claimDashboardStart('/w', 1000);
     expect(fs.readFileSync(lock, 'utf8').trim()).toBe(String(process.pid));
     took();
+  });
+
+  describe('when startup is blocked', () => {
+    let lock: string;
+    beforeEach(() => {
+      vi.useFakeTimers();
+      lock = dashboardStatePath('/w').replace(/\.json$/, '.lock');
+      fs.mkdirSync(path.dirname(lock), { recursive: true });
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    it('backs off and times out when a directory makes the lock unreadable', async () => {
+      fs.mkdirSync(lock);
+      const write = fs.writeFileSync;
+      let attempts = 0;
+      vi.spyOn(fs, 'writeFileSync').mockImplementation((...args) => {
+        // Make a synchronous retry loop fail the test instead of pinning the worker.
+        if (args[0] === lock && ++attempts > 10) throw new Error('Dashboard start is spinning');
+        return write(...args);
+      });
+      let failed = false;
+      const result = claimDashboardStart('/w', 125).catch((err: unknown) => {
+        failed = true;
+        return err;
+      });
+
+      expect(attempts).toBe(1);
+      await vi.advanceTimersByTimeAsync(124);
+      expect(failed).toBe(false);
+      expect(attempts).toBeGreaterThan(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await result).toMatchObject({
+        message: expect.stringContaining(`at ${lock}. Could not read the lock. Check that the lock path is a readable file`),
+      });
+      expect(fs.statSync(lock).isDirectory()).toBe(true);
+    });
+
+    it('times out without replacing a lock held by a live PID', async () => {
+      const content = `${process.pid}\n`;
+      fs.writeFileSync(lock, content);
+      const remove = vi.spyOn(fs, 'rmSync');
+      const result = claimDashboardStart('/w', 125).catch((err: unknown) => err);
+
+      await vi.advanceTimersByTimeAsync(150);
+      expect(await result).toMatchObject({
+        message: expect.stringContaining(`at ${lock}. PID ${process.pid} still holds the lock. Wait for that process to finish starting`),
+      });
+      expect(remove).not.toHaveBeenCalled();
+      expect(fs.readFileSync(lock, 'utf8')).toBe(content);
+    });
+  });
+
+  describe('a lock without a pid yet', () => {
+    let lock: string;
+    let claimed: boolean;
+    const claim = () => {
+      claimed = false;
+      return claimDashboardStart('/w').then((r) => ((claimed = true), r));
+    };
+    beforeEach(() => {
+      vi.useFakeTimers();
+      lock = dashboardStatePath('/w').replace(/\.json$/, '.lock');
+      fs.mkdirSync(path.dirname(lock), { recursive: true });
+      fs.writeFileSync(lock, '');
+      // The file's age must not matter, only how long the waiting start has seen it empty.
+      fs.utimesSync(lock, new Date(0), new Date(0));
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    it('belongs to a start that is just claiming it', async () => {
+      const next = claim();
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(claimed).toBe(false);
+      fs.writeFileSync(lock, `${process.pid}\n`); // the owner got to writing it
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(claimed).toBe(false);
+      fs.rmSync(lock);
+      await vi.advanceTimersByTimeAsync(100);
+      (await next)();
+    });
+
+    it('is taken over when it stays that way', async () => {
+      const next = claim();
+      await vi.advanceTimersByTimeAsync(2200);
+      expect(claimed).toBe(true);
+      (await next)();
+    });
+
+    it('is not taken over when its contents change before the grace period ends', async () => {
+      const result = claimDashboardStart('/w', 3000).catch((err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(1950);
+      fs.writeFileSync(lock, ' ');
+      await vi.advanceTimersByTimeAsync(1050);
+      expect(await result).toMatchObject({ message: expect.stringContaining('The lock has no PID yet') });
+      expect(fs.readFileSync(lock, 'utf8')).toBe(' ');
+    });
+
+    it('is not removed when the pid arrives after the last read', async () => {
+      const next = claim();
+      await vi.advanceTimersByTimeAsync(1900);
+      const read = fs.readFileSync.bind(fs) as (...a: unknown[]) => string;
+      const removed = vi.spyOn(fs, 'rmSync');
+      const reads = vi.spyOn(fs, 'readFileSync').mockImplementation(((...a: unknown[]) => {
+        const content = read(...a);
+        // The first read past the limit still sees it empty; the owner writes right after it.
+        if (a[0] === lock && content === '' && performance.now() - start > 2000) fs.writeFileSync(lock, `${process.pid}\n`);
+        return content;
+      }) as typeof fs.readFileSync);
+      const start = performance.now() - 1900;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(claimed).toBe(false);
+      expect(removed).not.toHaveBeenCalled();
+      reads.mockRestore();
+      expect(fs.readFileSync(lock, 'utf8').trim()).toBe(String(process.pid));
+      fs.rmSync(lock);
+      await vi.advanceTimersByTimeAsync(100);
+      (await next)();
+    });
   });
 });
 

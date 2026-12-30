@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fatal } from '../core/errors.js';
 import {
   ClaudeTranscriptSource,
   StreamJsonSource,
@@ -138,6 +139,14 @@ function alive(pid: number): boolean {
   }
 }
 
+function readLock(lock: string): string | undefined {
+  try {
+    return fs.readFileSync(lock, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Claims the right to start `root`'s dashboard: a lock file beside the state file, created with
  * `wx` so only one process gets it. A second start waits for the holder to finish (it then finds
@@ -146,7 +155,8 @@ function alive(pid: number): boolean {
 export async function claimDashboardStart(root: string, timeoutMs = 15_000): Promise<() => void> {
   const lock = dashboardStatePath(root).replace(/\.json$/, '.lock');
   fs.mkdirSync(path.dirname(lock), { recursive: true });
-  const deadline = Date.now() + timeoutMs;
+  const deadline = performance.now() + timeoutMs;
+  let withoutPid: { content: string; since: number } | undefined;
   for (;;) {
     try {
       fs.writeFileSync(lock, `${process.pid}\n`, { flag: 'wx' });
@@ -160,18 +170,38 @@ export async function claimDashboardStart(root: string, timeoutMs = 15_000): Pro
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
     }
-    let holder = NaN;
-    try {
-      holder = Number.parseInt(fs.readFileSync(lock, 'utf8'), 10);
-    } catch {
-      continue; // released between our attempt and the read
+    const content = readLock(lock);
+    const now = performance.now();
+    let reason: string;
+    if (content === undefined) {
+      withoutPid = undefined;
+      reason = 'Could not read the lock. Check that the lock path is a readable file';
+    } else {
+      const holder = Number.parseInt(content, 10);
+      let abandoned: boolean;
+      if (Number.isInteger(holder)) {
+        withoutPid = undefined;
+        abandoned = !alive(holder);
+        reason = `PID ${holder} still holds the lock. Wait for that process to finish starting`;
+      } else {
+        // Creating the lock and writing the PID are separate: only reclaim unchanged content
+        // without a PID after observing it for the full grace period.
+        if (withoutPid?.content !== content) withoutPid = { content, since: now };
+        abandoned = now - withoutPid.since > 2000;
+        reason = 'The lock has no PID yet. Wait for the other start to finish';
+      }
+      if (abandoned) {
+        // A starter could have updated the lock since we read it.
+        if (now < deadline && readLock(lock) === content) fs.rmSync(lock, { force: true });
+        withoutPid = undefined;
+        reason = 'The lock could not be safely reclaimed. Check for another dashboard start';
+      }
     }
-    if (!Number.isInteger(holder) || !alive(holder) || Date.now() > deadline) {
-      // A dead holder (or one stuck past the deadline) left the lock behind: take it over.
-      fs.rmSync(lock, { force: true });
-      continue;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      fatal(`Timed out waiting for the dashboard start lock at ${lock}. ${reason}, then retry \`squad dashboard\`.`);
     }
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, Math.min(50, remaining)));
   }
 }
 

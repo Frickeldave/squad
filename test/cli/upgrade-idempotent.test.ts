@@ -23,6 +23,7 @@ import {
   detectSelfUpgradeTag,
   planUpgradeFiles,
 } from '@bradygaster/squad-cli/core/upgrade';
+import { FRAMEWORK_WORKFLOWS } from '@bradygaster/squad-sdk';
 import { getTemplatesDir } from '../../packages/squad-cli/src/cli/core/templates.js';
 import { getPackageVersion } from '@bradygaster/squad-cli/core/version';
 import {
@@ -218,6 +219,44 @@ describe('squad upgrade: idempotent, backed up, dry-run writes nothing (#2297, #
     expect(readFileSync(edited, 'utf8')).not.toContain('My local rule.');
   });
 
+  describe('workflows that init leaves out (#2527)', () => {
+    const optIn = ['squad-ci.yml', 'squad-docs.yml', 'squad-insider-release.yml', 'squad-label-enforce.yml', 'squad-preview.yml', 'squad-promote.yml', 'squad-release.yml'];
+    const workflow = (file: string) => join(TEST_ROOT, '.github', 'workflows', file);
+    const shipped = (file: string) => readFileSync(join(getTemplatesDir(), 'workflows', file), 'utf8').replace(/\r\n/g, '\n');
+    const installed = () => readdirSync(join(TEST_ROOT, '.github', 'workflows')).filter((f) => f.endsWith('.yml')).sort();
+
+    it('covers every shipped workflow outside the framework set', () => {
+      const all = readdirSync(join(getTemplatesDir(), 'workflows')).filter((f) => f.endsWith('.yml'));
+      expect(all.filter((f) => !FRAMEWORK_WORKFLOWS.includes(f)).sort()).toEqual(optIn);
+    });
+
+    it('upgrade right after init plans and creates none of them, and restores a missing framework one', async () => {
+      const afterInit = installed();
+      expect(afterInit).toEqual([...FRAMEWORK_WORKFLOWS].sort());
+      const logs: string[] = [];
+      vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(' ')); });
+      await runUpgrade(TEST_ROOT, { dryRun: true });
+      expect(logs.join('\n')).not.toContain('.github/workflows/');
+
+      rmSync(workflow('squad-triage.yml'));
+      await runUpgrade(TEST_ROOT);
+      expect(installed()).toEqual(afterInit);
+    });
+
+    it('refreshes one the project has, and leaves the others and a deleted one alone', async () => {
+      writeFileSync(workflow('squad-promote.yml'), `# older template\n${shipped('squad-promote.yml')}`);
+      await runUpgrade(TEST_ROOT);
+      expect(readFileSync(workflow('squad-promote.yml'), 'utf8').replace(/\r\n/g, '\n')).toBe(shipped('squad-promote.yml'));
+      expect(installed()).toEqual([...FRAMEWORK_WORKFLOWS, 'squad-promote.yml'].sort());
+
+      // An earlier upgrade recorded it as shipped; deleting it must stick.
+      expect(readShippedManifest(TEST_ROOT)?.files).toHaveProperty('.github/workflows/squad-promote.yml');
+      rmSync(workflow('squad-promote.yml'));
+      await runUpgrade(TEST_ROOT);
+      expect(installed()).toEqual([...FRAMEWORK_WORKFLOWS].sort());
+    });
+  });
+
   it('preserves a customized .NET squad-ci workflow and reports that exact action in dry-run', async () => {
     writeFileSync(join(TEST_ROOT, 'App.csproj'), '<Project />\n');
     const workflow = join(TEST_ROOT, '.github', 'workflows', 'squad-ci.yml');
@@ -304,6 +343,27 @@ describe('squad upgrade: idempotent, backed up, dry-run writes nothing (#2297, #
     expect(result.filesUpdated).toContain('.squad/templates/retired-dir/old.md (removed)');
     const after = readShippedManifest(TEST_ROOT)!;
     expect(after.files['.squad/templates/retired-dir/old.md']).toBeUndefined();
+  });
+
+  it('upgrade leaves an existing .squad/templates/casting/ pool alone after Squad stops shipping it (#1972)', async () => {
+    const castingDir = join(TEST_ROOT, '.squad', 'templates', 'casting');
+    expect(existsSync(castingDir)).toBe(false);
+
+    // Simulate a project initialized before #1972: the pool was shipped verbatim and recorded in the manifest.
+    const pool = '[\n    "Fry",\n    "Leela",\n    "Bender"\n]\n';
+    mkdirSync(castingDir, { recursive: true });
+    writeFileSync(join(castingDir, 'Futurama.json'), pool);
+    writeFileSync(join(castingDir, 'MyUniverse.json'), '["Custom"]\n');
+    const manifestPath = join(TEST_ROOT, ...SHIPPED_MANIFEST_RELATIVE_PATH.split('/'));
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    manifest.files['.squad/templates/casting/Futurama.json'] = contentHash(pool);
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    const before = snapshot(castingDir);
+
+    const result = await runUpgrade(TEST_ROOT);
+
+    expect(diffSnapshots(before, snapshot(castingDir))).toEqual([]);
+    expect(result.filesUpdated.filter(f => f.includes('templates/casting/'))).toEqual([]);
   });
 
   it('removes stale .copilot/skills copies that are provably Squad-shipped and keeps user skills (#2047, #2232)', async () => {

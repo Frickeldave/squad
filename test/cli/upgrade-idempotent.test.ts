@@ -23,6 +23,7 @@ import {
   detectSelfUpgradeTag,
   planUpgradeFiles,
 } from '@bradygaster/squad-cli/core/upgrade';
+import { FRAMEWORK_WORKFLOWS } from '@bradygaster/squad-sdk';
 import { getTemplatesDir } from '../../packages/squad-cli/src/cli/core/templates.js';
 import { getPackageVersion } from '@bradygaster/squad-cli/core/version';
 import {
@@ -216,6 +217,44 @@ describe('squad upgrade: idempotent, backed up, dry-run writes nothing (#2297, #
     expect(readFileSync(live, 'utf8')).not.toContain('older template');
     expect(readFileSync(edited + '.local-backup', 'utf8')).toContain('My local rule.');
     expect(readFileSync(edited, 'utf8')).not.toContain('My local rule.');
+  });
+
+  describe('workflows that init leaves out (#2527)', () => {
+    const optIn = ['squad-ci.yml', 'squad-docs.yml', 'squad-insider-release.yml', 'squad-label-enforce.yml', 'squad-preview.yml', 'squad-promote.yml', 'squad-release.yml'];
+    const workflow = (file: string) => join(TEST_ROOT, '.github', 'workflows', file);
+    const shipped = (file: string) => readFileSync(join(getTemplatesDir(), 'workflows', file), 'utf8').replace(/\r\n/g, '\n');
+    const installed = () => readdirSync(join(TEST_ROOT, '.github', 'workflows')).filter((f) => f.endsWith('.yml')).sort();
+
+    it('covers every shipped workflow outside the framework set', () => {
+      const all = readdirSync(join(getTemplatesDir(), 'workflows')).filter((f) => f.endsWith('.yml'));
+      expect(all.filter((f) => !FRAMEWORK_WORKFLOWS.includes(f)).sort()).toEqual(optIn);
+    });
+
+    it('upgrade right after init plans and creates none of them, and restores a missing framework one', async () => {
+      const afterInit = installed();
+      expect(afterInit).toEqual([...FRAMEWORK_WORKFLOWS].sort());
+      const logs: string[] = [];
+      vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(' ')); });
+      await runUpgrade(TEST_ROOT, { dryRun: true });
+      expect(logs.join('\n')).not.toContain('.github/workflows/');
+
+      rmSync(workflow('squad-triage.yml'));
+      await runUpgrade(TEST_ROOT);
+      expect(installed()).toEqual(afterInit);
+    });
+
+    it('refreshes one the project has, and leaves the others and a deleted one alone', async () => {
+      writeFileSync(workflow('squad-promote.yml'), `# older template\n${shipped('squad-promote.yml')}`);
+      await runUpgrade(TEST_ROOT);
+      expect(readFileSync(workflow('squad-promote.yml'), 'utf8').replace(/\r\n/g, '\n')).toBe(shipped('squad-promote.yml'));
+      expect(installed()).toEqual([...FRAMEWORK_WORKFLOWS, 'squad-promote.yml'].sort());
+
+      // An earlier upgrade recorded it as shipped; deleting it must stick.
+      expect(readShippedManifest(TEST_ROOT)?.files).toHaveProperty('.github/workflows/squad-promote.yml');
+      rmSync(workflow('squad-promote.yml'));
+      await runUpgrade(TEST_ROOT);
+      expect(installed()).toEqual([...FRAMEWORK_WORKFLOWS].sort());
+    });
   });
 
   it('preserves a customized .NET squad-ci workflow and reports that exact action in dry-run', async () => {

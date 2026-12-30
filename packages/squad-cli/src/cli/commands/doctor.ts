@@ -13,7 +13,8 @@
 import path from 'node:path';
 import { lstatSync, readFileSync, readdirSync, realpathSync, type Dirent } from 'node:fs';
 import { exec, execFileSync } from 'node:child_process';
-import { FSStorageProvider, resolveStateBackend, type StateBackendType } from '@bradygaster/squad-sdk';
+import { FSStorageProvider, type StateBackendType } from '@bradygaster/squad-sdk';
+import { resolveStateTarget } from '../core/state-target.js';
 import { detectHistoricalCastingSchema, readCastingRegistryPair } from '@bradygaster/squad-sdk/casting';
 import { resolveSquad, resolveSquadPaths, clearResolveSquadCache } from '@bradygaster/squad-sdk/resolution';
 import { fatalNoSquad } from '../core/errors.js';
@@ -352,7 +353,8 @@ function configuredStateBackend(squadDir: string): StateBackendType | undefined 
 
 function checkBackendDecisionsMd(cwd: string, squadDir: string, stateBackend: 'orphan' | 'two-layer'): DoctorCheck {
   try {
-    const backend = resolveStateBackend(squadDir, cwd, stateBackend);
+    // A linked project's state is in the team repo (#2320). Nothing is fetched here.
+    const { backend, linked } = resolveStateTarget(squadDir, cwd, { backend: stateBackend });
     if (backend.name !== stateBackend) {
       return {
         name: 'decisions.md exists',
@@ -367,7 +369,8 @@ function checkBackendDecisionsMd(cwd: string, squadDir: string, stateBackend: 'o
       status: exists ? 'pass' : 'fail',
       message: exists
         ? `file present in squad-state (${stateBackend} backend)`
-        : `file not found in squad-state (${stateBackend} backend)`,
+        : `file not found in squad-state (${stateBackend} backend)` +
+          (linked ? "; if the team has published its state, run 'squad sync --pull' to bring it into the team repo" : ''),
     };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);

@@ -10,6 +10,7 @@ import { createFirstInstallFixture } from './helpers/gh-aw-install-fixture.js';
 import { authorizeSquadCommand, classifySquadCommand } from '../workflows/shared/squad-command-contract.mjs';
 import { compileWithPinnedActions } from '../workflows/shared/squad-install-verifier.mjs';
 import { DIAGNOSTIC_RUNTIME_SHA, diagnosticRuntime, fetchDiagnosticRuntime } from './helpers/gh-aw-diagnostic-runtime.js';
+import { fetchPinnedRuntimeFile } from './helpers/gh-aw-pinned-runtime.js';
 import { validateCreateReceipt } from '../workflows/shared/squad-activation.mjs';
 import { parseStructuredData } from '../workflows/shared/check-agent-binding.mjs';
 
@@ -61,14 +62,7 @@ beforeAll(async () => {
   const sources = new Map(await Promise.all([
     'sanitize_content.cjs', 'sanitize_content_core.cjs', 'markdown_code_region_balancer.cjs',
     'repo_helpers.cjs', 'slash_command_matcher.cjs', 'glob_pattern_helpers.cjs', 'error_codes.cjs',
-  ].map(async name => {
-    const response = await fetch(
-      `https://raw.githubusercontent.com/github/gh-aw-actions/${runtimeSha}/setup/js/${name}`,
-      { signal: AbortSignal.timeout(30_000) },
-    );
-    if (!response.ok) throw new Error(`Pinned sanitizer fetch failed: ${name} HTTP ${response.status}`);
-    return [name, await response.text()] as const;
-  })));
+  ].map(async name => [name, await fetchPinnedRuntimeFile(runtimeSha, `js/${name}`)] as const)));
   const modules = new Map<string, { exports: Record<string, any> }>();
   const load = (name: string): Record<string, any> => {
     if (modules.has(name)) return modules.get(name)!.exports;

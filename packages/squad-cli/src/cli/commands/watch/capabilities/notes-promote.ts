@@ -13,7 +13,8 @@
  */
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { FSStorageProvider, resolveStateBackend, TwoLayerBackend } from '@bradygaster/squad-sdk';
+import { FSStorageProvider, TwoLayerBackend } from '@bradygaster/squad-sdk';
+import { resolveStateTarget } from '../../../core/state-target.js';
 import type { WatchCapability, WatchContext, PreflightResult, CapabilityResult } from '../types.js';
 
 const storage = new FSStorageProvider();
@@ -68,9 +69,8 @@ export class NotesPromoteCapability implements WatchCapability {
       return { ok: false, reason: '.squad/ directory not found' };
     }
     // Cheap check: only relevant when stateBackend is two-layer.
-    const repoRoot = context.teamRoot;
     try {
-      const backend = resolveStateBackend(squadDir, repoRoot);
+      const { backend } = resolveStateTarget(squadDir, context.teamRoot);
       if (!(backend instanceof TwoLayerBackend)) {
         return { ok: false, reason: `stateBackend is '${backend.name}', not 'two-layer'` };
       }
@@ -89,25 +89,28 @@ export class NotesPromoteCapability implements WatchCapability {
     }
 
     const squadDir = path.join(context.teamRoot, '.squad');
-    const repoRoot = context.teamRoot;
 
     let backend: TwoLayerBackend;
+    let refs: string[];
     try {
-      const resolved = resolveStateBackend(squadDir, repoRoot);
-      if (!(resolved instanceof TwoLayerBackend)) {
-        return { success: true, summary: `notes-promote: skipped (backend=${resolved.name})` };
+      // A linked project's notes and state are in the team repo (#2320), not in context.teamRoot.
+      let target = resolveStateTarget(squadDir, context.teamRoot);
+      if (!(target.backend instanceof TwoLayerBackend)) {
+        return { success: true, summary: `notes-promote: skipped (backend=${target.backend.name})` };
       }
-      backend = resolved;
+      refs = listSquadNotesRefs(target.repoRoot);
+      if (refs.length === 0) {
+        return { success: true, summary: 'notes-promote: no squad notes refs' };
+      }
+      // Promoting writes state, so only now adopt what the team has published: an idle round stays
+      // off the network, and a write never starts a separate state branch.
+      if (target.linked) target = resolveStateTarget(squadDir, context.teamRoot, { adoptPublishedState: true });
+      backend = target.backend as TwoLayerBackend;
     } catch (err) {
       return {
         success: false,
         summary: `notes-promote: resolveStateBackend failed — ${err instanceof Error ? err.message : err}`,
       };
-    }
-
-    const refs = listSquadNotesRefs(repoRoot);
-    if (refs.length === 0) {
-      return { success: true, summary: 'notes-promote: no squad notes refs' };
     }
 
     let promoted = 0;

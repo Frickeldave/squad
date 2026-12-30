@@ -9,6 +9,7 @@
  */
 
 import { normalizeEol } from '../utils/normalize-eol.js';
+import { scanMarkdownLines } from '../utils/markdown-lines.js';
 
 import type {
   SquadConfig,
@@ -650,6 +651,9 @@ function parseMarkdownTableCells(line: string): string[] {
  * Looks for headings that denote individual decisions and checks body text
  * for config-relevant keywords (model, routing, governance, tier, agent).
  *
+ * `##` and `###` headings start a decision, except inside fenced code blocks.
+ * A fence that is never closed runs to the end of the document and adds a warning.
+ *
  * @param content - Raw decisions.md content
  * @returns Parsed decisions and warnings
  */
@@ -664,10 +668,18 @@ export function parseDecisionsMarkdown(
     return { decisions, warnings };
   }
 
-  const lines = content.split('\n');
+  const { lines, unclosedFenceIndex } = scanMarkdownLines(content);
+  if (unclosedFenceIndex !== null) {
+    warnings.push(
+      `decisions.md: the code fence opened on line ${unclosedFenceIndex + 1} is never closed; ` +
+        'headings after it are not read as decisions',
+    );
+  }
+
   let currentTitle: string | null = null;
   let currentHeadingLevel: number | undefined;
   let currentDate: string | undefined;
+  let currentAuthor: string | undefined;
   let bodyLines: string[] = [];
 
   const CONFIG_KEYWORDS = /\b(model|routing|governance|tier|agent|fallback|config|migration)\b/i;
@@ -679,33 +691,24 @@ export function parseDecisionsMarkdown(
       const body = bodyLines.join('\n').trim();
       const configRelevant = CONFIG_KEYWORDS.test(currentTitle) || CONFIG_KEYWORDS.test(body);
 
-      // Extract author from body lines
-      let author: string | undefined;
-      for (const bl of bodyLines) {
-        const authorMatch = bl.trim().match(AUTHOR_LINE);
-        if (authorMatch) {
-          author = authorMatch[1]!.trim();
-          break;
-        }
-      }
-
       const decision: ParsedDecision = { title: currentTitle, body, configRelevant };
       if (currentDate) decision.date = currentDate;
-      if (author) decision.author = author;
+      if (currentAuthor) decision.author = currentAuthor;
       if (currentHeadingLevel !== undefined) decision.headingLevel = currentHeadingLevel;
 
       decisions.push(decision);
     }
     currentTitle = null;
     currentDate = undefined;
+    currentAuthor = undefined;
     currentHeadingLevel = undefined;
     bodyLines = [];
   };
 
-  for (const line of lines) {
-    const trimmed = line.trim();
+  for (const { text, inFence, headingLevel } of lines) {
+    const trimmed = text.trim();
 
-    const headingMatch = trimmed.match(/^(###?)\s+(.+)/);
+    const headingMatch = headingLevel === null ? null : trimmed.match(/^(###?)\s+(.+)/);
     if (headingMatch) {
       flush();
       const hashes = headingMatch[1]!;
@@ -724,7 +727,9 @@ export function parseDecisionsMarkdown(
     }
 
     if (currentTitle) {
-      bodyLines.push(line);
+      bodyLines.push(text);
+      // An author line inside a fenced example belongs to the example.
+      if (!inFence) currentAuthor ??= trimmed.match(AUTHOR_LINE)?.[1]?.trim();
     }
   }
 

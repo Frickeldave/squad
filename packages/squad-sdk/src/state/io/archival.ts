@@ -30,6 +30,8 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import path from 'node:path';
 
+import { HEADING_RE, scanMarkdownLines, type ScannedLine } from '../../utils/markdown-lines.js';
+
 /** Thrown when an archive destination cannot be committed. */
 export class UntrackedArchiveDestinationError extends Error {
   readonly destination: string;
@@ -148,54 +150,11 @@ export function isCommittableDestination(
 //
 // `decisions.md` contains fenced samples with lines like `# In workflows/squad.md:`.
 // A naive `^#{1,6} ` regex treats those as headings and corrupts the samples,
-// so every scanner below tracks fence state.
+// so everything below goes through the shared scanner in utils/markdown-lines.ts.
 // ---------------------------------------------------------------------------
 
-const FENCE_RE = /^\s{0,3}(`{3,}|~{3,})/;
-// The trailing `\r` is captured rather than matched by `.` — JS's `.` excludes
-// `\r`, so a naive `(.*)$` matches ZERO headings in a CRLF file. `.squad/decisions.md`
-// is CRLF on Windows, where this repo is developed, so getting this wrong makes
-// demotion a silent no-op and makes append-verification pass vacuously.
-// Capturing the line ending also lets demotion rebuild a line byte-for-byte.
-const HEADING_RE = /^(#{1,6})([ \t]+)(.*?)(\r?)$/;
-
-interface ScannedLine {
-  readonly text: string;
-  readonly inFence: boolean;
-  readonly headingLevel: number | null;
-}
-
 function scanLines(markdown: string): ScannedLine[] {
-  const out: ScannedLine[] = [];
-  let fence: string | null = null;
-
-  for (const text of markdown.split('\n')) {
-    const fenceMatch = FENCE_RE.exec(text);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]?.[0] ?? '`';
-      if (fence === null) {
-        fence = marker;
-        out.push({ text, inFence: true, headingLevel: null });
-        continue;
-      }
-      if (marker === fence) {
-        fence = null;
-        out.push({ text, inFence: true, headingLevel: null });
-        continue;
-      }
-    }
-
-    if (fence !== null) {
-      out.push({ text, inFence: true, headingLevel: null });
-      continue;
-    }
-
-    const heading = HEADING_RE.exec(text);
-    const level = heading?.[1]?.length ?? null;
-    out.push({ text, inFence: false, headingLevel: level });
-  }
-
-  return out;
+  return scanMarkdownLines(markdown).lines;
 }
 
 /**
@@ -242,9 +201,9 @@ export function demoteHeadings(markdown: string, by = 2): string {
     .map((line) => {
       if (line.headingLevel === null) return line.text;
       const match = HEADING_RE.exec(line.text);
-      if (!match?.[1]) return line.text;
-      const level = Math.min(6, match[1].length + by);
-      return `${'#'.repeat(level)}${match[2] ?? ' '}${match[3] ?? ''}${match[4] ?? ''}`;
+      if (!match) return line.text;
+      const [, indent = '', hashes = '', spacing = ' ', text = '', eol = ''] = match;
+      return `${indent}${'#'.repeat(Math.min(6, hashes.length + by))}${spacing}${text}${eol}`;
     })
     .join('\n');
 }

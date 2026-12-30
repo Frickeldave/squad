@@ -10,12 +10,12 @@ import { parse as parseJsonc } from 'jsonc-parser';
 import {
   FSStorageProvider,
   VERSION as SDK_VERSION,
-  resolveStateBackend,
   verifyStateBackend,
   type StateBackend,
   type StateBackendType,
 } from '@bradygaster/squad-sdk';
 import { parseCharterMarkdown } from '@bradygaster/squad-sdk/agents';
+import { resolveStateTarget } from '../core/state-target.js';
 import { readCastingRegistryPair } from '@bradygaster/squad-sdk/casting';
 import {
   parseRoutingRulesMarkdown,
@@ -582,7 +582,7 @@ function checkStateBackend(
 
   try {
     const backend = captureResolverOutput(() =>
-      resolveStateBackend(localSquadDir, repoRoot, configured),
+      resolveStateTarget(localSquadDir, repoRoot, { backend: configured }).backend,
     );
     if (!backendMatches(backend, configured)) {
       return fail(
@@ -880,7 +880,7 @@ function buildHealthReport(
   if (hasRuntimeBackend) {
     try {
       resolvedBackend = captureResolverOutput(() =>
-        resolveStateBackend(runtimeConfigDir, repoRoot),
+        resolveStateTarget(runtimeConfigDir, repoRoot).backend,
       );
     } catch {
       resolvedBackend = undefined;

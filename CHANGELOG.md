@@ -8,6 +8,9 @@ All notable changes to this project will be documented in this file.
 
 - Fix Windows launcher resolution for workspace-local Squad and npx shims (`@bradygaster/squad-cli`, `@bradygaster/squad-sdk`: patch).
 - Harden generated configuration, remote detection, input parsing, and self-upgrade commands against unsafe or pathological inputs, and avoid probing retired profile squads while resolving legacy team roots (`@bradygaster/squad-cli`, `@bradygaster/squad-sdk`: patch) (#2543).
+- **Casting:** additive casts now accept multiple members that share a role;
+  retiring recasts still require the existing stable id for a same-role
+  replacement (#2524).
 
 ## [2.0.0] - 2026-11-18
 

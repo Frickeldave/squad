@@ -141,7 +141,8 @@ function writeFilesToOrphanBranch(dest: string, files: StateFile[]): number {
     const parentSha = execFileSync('git', ['rev-parse', 'refs/heads/squad-state'], {
       cwd: dest, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
     }).trim();
-    const existing = new Set(execFileSync('git', ['ls-tree', '-r', '--name-only', '-z', parentSha], {
+    // --full-tree: dest may be a subdirectory of the repository.
+    const existing = new Set(execFileSync('git', ['ls-tree', '-r', '--full-tree', '--name-only', '-z', parentSha], {
       cwd: dest, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
     }).split('\0').filter(Boolean));
 

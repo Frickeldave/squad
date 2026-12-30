@@ -36,7 +36,7 @@ This migrates existing state, creates the orphan branch, and installs git hooks 
 When you choose `orphan` or `two-layer`:
 - **Git hooks** (pre-push, post-merge, post-checkout, post-rewrite, pre-commit, post-commit) are installed in `.git/hooks/`
 - The sync hooks (pre-push, post-merge, post-checkout, post-rewrite) keep the `squad-state` branch in sync automatically when you push/pull
-- The **pre-commit** hook guards against accidentally staging two-layer mutable state (decisions, histories, casting, routing) into a working-tree commit — it refuses with an explanation if detected
+- The **pre-commit** hook guards against accidentally staging two-layer mutable state (`decisions.md`, agent histories, `memory/`, `identity/`) into a working-tree commit — it refuses with an explanation if detected. Casting and routing are static configuration and stay committable on your normal branch
 - The **post-commit** hook flushes any pending two-layer state onto the orphan branch after each commit (best-effort, never blocks)
 - Hooks chain with existing hooks (husky, etc.) — nothing is overwritten
 
@@ -97,6 +97,25 @@ If a non-default backend fails to initialize (e.g., Git is not available, permis
 ```
 Warning: State backend 'two-layer' failed: <reason>. Falling back to 'local'.
 ```
+### Linked Projects
+A project linked to a team repo (`teamRoot` in its `.squad/config.json`, which `squad link` writes) keeps its state with the team. With `orphan` or `two-layer`, that is the team repo's `squad-state` branch, not the project's. The backend type is still read from the project's `.squad/config.json`. The team repo must be a Git repository of its own: its Git root has to be the team repo itself (a worktree counts), after symlinks and junctions are resolved. If the team root isn't in a Git repository, only sits inside another repository, or its `.squad/` is a link out of the team repo, Squad stops with an error naming the team root instead of falling back to `local` or writing state into another repository. It also stops when `teamRoot` names a repository with no team `.squad/` directory, such as a stale path.
+
+`squad sync` pushes and pulls the team repo's `squad-state` branch (and notes for `two-layer`), using the same remote that Squad adopts published state from (below), or the one you name with `--remote`. The project itself doesn't have to be a Git repository. It finds the squad the same way other commands do, so a linked squad in a monorepo subfolder syncs too. The Git hooks Squad installs run in the project repo and don't sync the team repo yet, so run `squad sync` there after pulling or before pushing team state.
+
+Before first use, Squad adopts the team's published state when the team repo doesn't have it: the `squad-state` branch when there's no local one, as in a fresh clone, and, for `two-layer`, the notes ref `refs/notes/squad` when there's no local one, even if the branch is already there. These come from the team repo's remote: the current branch's remote, else `origin`, else the only remote. If there are several and none of them qualifies, Squad stops and asks you to run `squad sync --pull --remote <name>`. Even a `--single-branch` clone works.
+
+- Squad then creates the local branch from the fetched refs before reading or writing. If the remote has no `squad-state` branch yet, the first write starts one.
+- Notes are fetched into a holding ref and become `refs/notes/squad` only if the clone still has none, so local notes are never replaced. Squad doesn't fetch the per-agent `refs/notes/squad/*`, which can't sit next to the backend's own ref in one repository. If the clone already has per-agent notes, Squad warns and works from the `squad-state` branch alone.
+- `two-layer` stops in a shallow clone of the team repo: its notes are on the real root commit, which the clone lacks. Run `git fetch --unshallow` first.
+- If the remote can't be reached, Squad stops with a message instead of starting a separate history: run `squad sync --pull` once it's reachable. An `orphan` clone that already has `origin/squad-state` uses it while offline.
+- If the remote answers and has no `squad-state` branch, a leftover `origin/squad-state` in the clone is ignored, so state deleted on the remote doesn't come back.
+- If several remotes have a `squad-state` branch at different commits, Squad stops and asks you to create the local branch from the right one.
+- Hooks, `squad lockout`, `squad doctor`, `squad health` and `squad notes promote --dry-run` don't adopt or fetch anything. `squad sync` fetches from the remote you chose.
+- Fetches never prompt. For SSH, Squad adds the batch option to the `ssh` or `plink` command Git is configured to use; a wrapper it doesn't recognize is left as it is, and the fetch times out after a minute.
+
+`squad sync --pull` never drops local history, for notes as well as branches: it creates or fast-forwards a local ref, keeps one that is ahead, and reports one that has diverged. This applies to every project on a Git backend, linked or not. The installed Git hooks still fetch notes with force ([#2589](https://github.com/github/squad/issues/2589)).
+
+The team repo must also have a `.git` of its own (a directory, or a gitfile for a worktree). A Git directory planted in an ordinary folder isn't accepted, since Squad would otherwise run that directory's configured commands when it fetches.
 
 ---
 ## Comparison
@@ -127,6 +146,81 @@ git notes --ref=squad show $(git rev-list --max-parents=0 HEAD)
 # Pretty-print
 git notes --ref=squad show $(git rev-list --max-parents=0 HEAD) | python -m json.tool
 ```
+
+If Squad reports `Unreadable Squad state at refs/notes/squad …`, that blob isn't a JSON object of strings, for example after a hand edit or a foreign tool, or the root commit has no note while the ref holds others. Squad then leaves it untouched instead of writing over it. If the message says this is a shallow clone, run `git fetch --unshallow` first: the note is on the real root commit, which a shallow clone doesn't have.
+
+Otherwise, stop Squad sessions and anything that runs `squad sync` in that clone, and run this script there. It works for `two-layer` and for a repository that still has only the notes:
+
+```bash
+node -e '
+const { execFileSync } = require("node:child_process");
+const run = (cwd, args, input) => execFileSync("git", args, { cwd, input, encoding: "utf8", maxBuffer: 1 << 30, stdio: ["pipe", "pipe", "pipe"] });
+const safe = (text) => JSON.stringify(text).replace(/[^\x20-\x7e]/g, (c) => String.fromCharCode(92) + "u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+const stop = (why) => { throw Object.assign(new Error(why), { ours: true }); };
+try {
+  const top = run(process.cwd(), ["rev-parse", "--show-toplevel"]).trim();
+  const git = (...args) => run(top, args);
+  if (git("rev-parse", "--is-shallow-repository").trim() === "true") stop("shallow clone: run git fetch --unshallow first");
+  const roots = git("rev-list", "--max-parents=0", "HEAD").split("\n").filter(Boolean);
+  if (roots.length !== 1) stop("HEAD has several root commits");
+  const root = roots[0];
+  const notes = git("rev-parse", "--verify", "refs/notes/squad").trim();
+  const branch = git("for-each-ref", "--format=%(objectname)", "refs/heads/squad-state").trim();
+  const others = git("ls-tree", "-r", "--full-tree", "--name-only", notes).split("\n").filter(Boolean).filter((e) => e.replace(/\//g, "") !== root);
+  if (others.length) stop(`refs/notes/squad also has notes on ${others.length} other commit(s); recover those by hand first`);
+  const isState = (n) => n !== null && typeof n === "object" && !Array.isArray(n) && Object.values(n).every((v) => typeof v === "string");
+  const kept = new Map();
+  let last = null, unreadable = 0;
+  for (const line of git("rev-list", "--topo-order", "--reverse", "--parents", notes).split("\n").filter(Boolean)) {
+    const [commit, ...parents] = line.split(" ");
+    let note = null;
+    try { note = JSON.parse(git("show", `${commit}:${root}`)); } catch { /* counted below */ }
+    if (!isState(note)) { unreadable++; continue; }
+    if (last && parents.length === 1 && parents[0] === last.commit)
+      for (const key of Object.keys(last.note)) if (!Object.hasOwn(note, key)) kept.delete(key);
+    for (const [key, value] of Object.entries(note)) kept.set(key, value);
+    last = { commit, note };
+  }
+  if (!last && !branch) stop("no readable version of the note, and no squad-state branch");
+  const state = Object.create(null);
+  let ever = new Set();
+  if (branch) {
+    for (const f of git("ls-tree", "-r", "-z", "--full-tree", "--name-only", branch).split("\0").filter(Boolean)) state[f] = git("show", `${branch}:${f}`);
+    ever = new Set(git("log", "-m", "--root", "--no-renames", "-z", "--format=", "--name-only", branch).split(/[\0\n]/));
+  }
+  // Keys that Squad accepts (no empty, . or .. path segment, no control characters).
+  const valid = (key) => !/[\x00\t\r\n]/.test(key) && key.split("/").every((part) => !["", ".", ".."].includes(part));
+  for (const [key, value] of kept) {
+    if (key in state || ever.has(key)) continue;
+    if (!valid(key)) { console.error(`left out ${safe(key)}: not a valid state key (still in the backup)`); continue; }
+    state[key] = value;
+    if (branch) console.error(`kept ${safe(key)}: in the notes, never on squad-state`);
+  }
+  const blob = run(top, ["hash-object", "-w", "--stdin"], JSON.stringify(state, null, 2)).trim();
+  const tree = run(top, ["mktree"], `100644 blob ${blob}\t${root}\n`).trim();
+  const next = git("commit-tree", tree, "-p", notes, "-m", "Repair squad state").trim();
+  const backup = `refs/squad-backup/notes-squad-${notes.slice(0, 12)}`;
+  run(top, ["update-ref", "--stdin"], `start\nverify refs/heads/squad-state ${branch || "0".repeat(notes.length)}\nupdate ${backup} ${notes}\nupdate refs/notes/squad ${next} ${notes}\nprepare\ncommit\n`);
+  console.error(`repaired: ${Object.keys(state).length} entries, ${unreadable} unreadable version(s) skipped; backup ${backup}`);
+} catch (err) {
+  console.error(`Not repaired, nothing changed: ${err.ours ? err.message : safe(String(err.stderr || err.message).slice(0, 500))}`);
+  process.exitCode = 1;
+}
+'
+```
+
+<!-- cspell:ignore topo -->
+
+What it does:
+
+- **With a `squad-state` branch**, that branch holds the full state and the note is only its mirror, so the note is rebuilt from the branch, one entry per file. Keys deleted there stay deleted. A key that the notes have and the branch never had, such as an entry left from the old `git-notes` backend, is kept and listed, so you can import it.
+- **Without the branch**, the note is rebuilt from its own history. The newest readable version isn't always complete: before Squad refused to write over damaged notes, the next write saved only its own key. So the script goes through every version. A key counts as deleted only if it disappears between two readable versions in a row; across a damaged one, it's kept.
+- The old ref is backed up under `refs/squad-backup/`, outside `refs/notes/`, which `squad sync` fetches and pushes. The backup and the repair are one Git transaction that fails if the notes or `squad-state` changed meanwhile. If anything goes wrong, it exits with an error and changes nothing. It writes no files in your checkout.
+- It stops if `refs/notes/squad` also holds notes on other commits, since Squad's next write keeps only the note on the root commit: recover those by hand first.
+
+If the ref was pushed, push the repaired ref (`git push <remote> refs/notes/squad`) before the next `squad sync` or sync hook. With `two-layer`, push `squad-state` first if it has commits the remote lacks, so the remote's mirror and branch agree. Don't delete the ref to get going again: code that uses `GitNotesBackend` directly has no other copy.
+
+Once you've checked the result, delete the backup (`git update-ref -d <backup ref>`), above all if the damaged note contained something it shouldn't have: the backup keeps it, and `git push --mirror` would publish it.
 ### Orphan Branch
 ```bash
 # List all state files
